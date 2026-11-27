@@ -204,9 +204,34 @@ function createWindow() {
   return win;
 }
 
+// 処理部の onnxruntime は「Visual C++ 再頒布可能パッケージ」の DLL を使う（多くの PC には入っている）
+const VC_REDIST_URL = 'https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist';
+function missingVcRuntime() {
+  if (!isWin) return false;
+  const sys32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  return !['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140_1.dll'].every((f) => fs.existsSync(path.join(sys32, f)));
+}
+
+async function askVcRuntime() {
+  const r = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    title: APP_TITLE,
+    message: '「Microsoft Visual C++ 再頒布可能パッケージ（x64）」が必要です。',
+    detail: 'このPCには入っていないようです。Microsoft のページから「X64」版をダウンロードしてインストールし、アプリを起動し直してください。',
+    buttons: ['ダウンロードページを開く', 'このまま起動してみる', '終了'],
+    defaultId: 0,
+    cancelId: 2,
+  });
+  if (r.response === 1) return true;
+  if (r.response === 0) await shell.openExternal(VC_REDIST_URL);
+  app.quit();
+  return false;
+}
+
 async function launch() {
   if (!mainWindow) return;
   await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
+  if (missingVcRuntime() && !(await askVcRuntime())) return;
   try {
     const info = await startBackend();
     if (mainWindow) await mainWindow.loadURL(info.url);
@@ -218,11 +243,15 @@ async function launch() {
 
 async function showStartError(e) {
   if (!mainWindow) return;
+  const log = tailLog();
+  const hint = /DLL load failed|msvcp140|vcruntime140/i.test(log)
+    ? `\n\n「Microsoft Visual C++ 再頒布可能パッケージ（x64）」を入れると直る可能性があります：\n${VC_REDIST_URL}`
+    : '';
   const r = await dialog.showMessageBox(mainWindow, {
     type: 'error',
     title: APP_TITLE,
     message: '処理部を起動できませんでした。',
-    detail: `${e.message}\n\n${tailLog()}`,
+    detail: `${e.message}${hint}\n\n${log}`,
     buttons: ['もう一度', 'ログのフォルダを開く', '終了'],
     defaultId: 0,
     cancelId: 2,

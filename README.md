@@ -20,6 +20,7 @@ Windows 用のデスクトップアプリ（インストーラー）と、ブラ
 Python や uv は不要です（アプリの中に入っています）。
 
 - 署名していないアプリなので、初回は「Windows によって PC が保護されました」と出ることがあります。「詳細情報」→「実行」で進めます
+- 「Microsoft Visual C++ 再頒布可能パッケージ（x64）」が必要です（多くのPCには入っています）。入っていないときは、起動時にダウンロードページへ案内します
 - 画面と操作はブラウザ版と同じです。画像・CSV の保存は保存先を選ぶ画面が出ます
 - 印刷のダイアログに「PDFに保存」があり、直接PDFファイルにできます
 - モデルはブラウザ版と同じ場所（`%LOCALAPPDATA%\album-face-counter\models`）を使うので、ダウンロード済みならそのまま使えます
@@ -32,12 +33,13 @@ Node.js（20以上）と uv が必要です。
 
 ```powershell
 cd desktop
-npm ci
+npm ci --include=dev
 npm run dist        # → desktop\dist\AlbumFaceCounter-Setup-<版>.exe（インストーラー）と win-unpacked\（インストール不要版）
 ```
 
 `npm run dist` は、uv で「どこに置いても動く Python」を取得して `uv.lock` どおりのライブラリとアプリ本体を入れ（`desktop\backend`）、Electron と一緒にまとめます。
-開発中は `npm start` で、リポジトリの uv 環境を使って起動できます。
+開発中は `npm start` で、リポジトリの uv 環境を使って起動できます（Electron 本体が見つからないと言われたら `node node_modules/electron/install.js`）。
+`NODE_ENV=production` が設定されている環境では、`--include=dev` を付けないと Electron などが入らないので注意してください。
 
 ## 必要なもの（ブラウザ版）
 
