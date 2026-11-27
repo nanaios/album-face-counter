@@ -102,7 +102,8 @@ def download(key: str, progress: ProgressFn | None = None, retries: int = 2) -> 
             h = hashlib.sha256()
             done = 0
             req = urllib.request.Request(spec.url, headers={"User-Agent": "album-face-counter"})
-            with urllib.request.urlopen(req, timeout=60) as resp, os.fdopen(fd, "wb") as out:
+            # 先にファイルを開く（接続に失敗しても必ず閉じられ、Windowsでも一時ファイルを消せる）
+            with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=60) as resp:
                 total = int(resp.headers.get("Content-Length") or spec.size)
                 while True:
                     chunk = resp.read(1 << 20)
@@ -119,7 +120,10 @@ def download(key: str, progress: ProgressFn | None = None, retries: int = 2) -> 
             return dest
         except Exception as exc:  # noqa: BLE001 - retry on any network/IO error
             last_error = exc
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     raise RuntimeError(f"{spec.label} のダウンロードに失敗しました: {last_error}")
 
 
