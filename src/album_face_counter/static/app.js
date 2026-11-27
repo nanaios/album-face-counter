@@ -101,6 +101,7 @@
   let popAreaId = null;
   const selected = new Set();
   const thumbs = new Map();
+  const desktop = window.afcDesktop || null;  // デスクトップ版（Electron）のときだけある
   let status = null;    // /api/status の内容
   let defaults = { ok_score: 0.6, check_score: 0.4, threshold: 0.3, detector: 'scrfd_10g', recognizer: 'arc_ada' };
 
@@ -177,6 +178,12 @@
   ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) chooseFile(f); });
+  // 枠の外に画像を落としたときに、画面がその画像に切り替わってしまわないようにする
+  document.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer && !drop.contains(e.target)) e.dataTransfer.dropEffect = 'none';
+  });
+  document.addEventListener('drop', (e) => e.preventDefault());
   $('optThreshold').addEventListener('input', (e) => { $('optThresholdVal').textContent = Number(e.target.value).toFixed(2); });
 
   function fillModelSelects() {
@@ -1213,9 +1220,11 @@
       if (!hasGroups) $(id).checked = false;
     }
     if (hasGroups && !$('prPersons').checked && !$('prTable').checked && !$('prImage').checked) $('prPersons').checked = true;
+    const pdfHint = desktop ? '「PDFに保存」でPDFファイルにもできます。' : '印刷画面で「PDFに保存」を選ぶとPDFにもできます。';
     $('printNote').textContent = hasGroups
-      ? `人物 ${persons().length}・合計 ${countedFaces().length}人。印刷画面で「PDFに保存」を選ぶとPDFにもできます。`
-      : '人物ごとの一覧は、③で分類したあとに印刷できます。';
+      ? `人物 ${persons().length}・合計 ${countedFaces().length}人。${pdfHint}`
+      : `人物ごとの一覧は、③で分類したあとに印刷できます。${pdfHint}`;
+    $('btnPrintPdf').hidden = !desktop;
     $('printDlg').hidden = false;
   }
   function closePrintDlg() { $('printDlg').hidden = true; }
@@ -1300,22 +1309,43 @@
   $('btnPrint').addEventListener('click', openPrintDlg);
   $('btnPrintCancel').addEventListener('click', closePrintDlg);
   $('printDlg').addEventListener('click', (e) => { if (e.target === $('printDlg')) closePrintDlg(); });
-  $('btnPrintGo').addEventListener('click', async () => {
+  function printOptions() {
     const opts = {
       image: $('prImage').checked, persons: $('prPersons').checked, table: $('prTable').checked,
       paper: document.querySelector('input[name="prPaper"]:checked').value,
     };
-    if (!opts.image && !opts.persons && !opts.table) { toast('印刷する内容を選んでください', true); return; }
-    $('btnPrintGo').disabled = true;
+    if (!opts.image && !opts.persons && !opts.table) { toast('印刷する内容を選んでください', true); return null; }
+    return opts;
+  }
+  async function runPrint(asPdf) {
+    const opts = printOptions();
+    if (!opts) return;
+    const buttons = [$('btnPrintGo'), $('btnPrintPdf')];
+    buttons.forEach((b) => { b.disabled = true; });
     try {
       const pages = await buildPrint(opts);
       closePrintDlg();
-      if (pages) setTimeout(() => window.print(), 60);
+      if (!pages) return;
+      if (asPdf) {
+        const r = await desktop.savePdf(`${baseName()}_印刷.pdf`);
+        $('printArea').textContent = '';
+        if (r && r.path) toast('PDFを保存しました', false, { label: 'フォルダを開く', fn: () => desktop.showItem(r.path) });
+        else if (r && r.error) toast('PDFを保存できませんでした：' + r.error, true);
+      } else if (desktop) {
+        // デスクトップ版は背景色も印刷できる方法で印刷する
+        const r = await desktop.print();
+        $('printArea').textContent = '';
+        if (r && !r.success && r.reason && r.reason !== 'cancelled') toast('印刷できませんでした：' + r.reason, true);
+      } else {
+        setTimeout(() => window.print(), 60);
+      }
     } finally {
-      $('btnPrintGo').disabled = false;
+      buttons.forEach((b) => { b.disabled = false; });
     }
-  });
-  window.addEventListener('afterprint', () => { $('printArea').textContent = ''; });
+  }
+  $('btnPrintGo').addEventListener('click', () => runPrint(false));
+  $('btnPrintPdf').addEventListener('click', () => runPrint(true));
+  window.addEventListener('afterprint', () => { if (!desktop) $('printArea').textContent = ''; });
   window.__afcBuildPrint = buildPrint;  // 動作確認用
 
   // ================================================================ save / restore

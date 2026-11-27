@@ -1,0 +1,78 @@
+{
+  "name": "album-face-counter-desktop",
+  "productName": "Album Face Counter",
+  "version": "0.4.0",
+  "description": "顔カウント＆人物分類（デスクトップ版）",
+  "author": "nanaios",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nanaios/album-face-counter.git"
+  },
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:backend": "node scripts/build-backend.mjs",
+    "dist": "node scripts/build-backend.mjs && electron-builder --win",
+    "dist:dir": "node scripts/build-backend.mjs && electron-builder --dir"
+  },
+  "build": {
+    "appId": "io.github.nanaios.album-face-counter",
+    "productName": "Album Face Counter",
+    "executableName": "AlbumFaceCounter",
+    "copyright": "© 2026 nanaios",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "loading.html",
+      "build/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "顔カウント＆人物分類",
+      "artifactName": "AlbumFaceCounter-Setup-${version}.exe",
+      "installerLanguages": [
+        "ja_JP"
+      ],
+      "language": "1041",
+      "deleteAppDataOnUninstall": false
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.png",
+      "category": "Graphics"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  }
+}

@@ -14,3 +14,9 @@ wheels/
 *.onnx
 *.part
 dist/
+
+# desktop app (Electron)
+desktop/node_modules/
+desktop/backend/
+desktop/.build-tmp/
+!desktop/build/

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<title>顔カウント＆人物分類</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+    background: #f5f6f8; color: #2b2d36;
+    font-family: "Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  }
+  .spinner {
+    width: 40px; height: 40px; border-radius: 50%;
+    border: 4px solid #d8dbe3; border-top-color: #2f6fed;
+    animation: spin .9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  h1 { font-size: 20px; margin: 0; }
+  p { margin: 0; color: #6b6f7d; font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="spinner" role="progressbar" aria-label="起動中"></div>
+  <h1>顔カウント＆人物分類</h1>
+  <p>起動しています。初めて起動するときは少し時間がかかります。</p>
+</body>
+</html>
