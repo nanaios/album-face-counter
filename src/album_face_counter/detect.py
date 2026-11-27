@@ -56,6 +56,58 @@ class SCRFD:
         return np.concatenate(boxes).astype(np.float32), np.concatenate(points).astype(np.float32)
 
 
+class RetinaFace:
+    """RetinaFace（ResNet-50）。SCRFDと同じ run() の形で使えるようにしたもの。"""
+
+    STEPS = (8, 16, 32)
+    MIN_SIZES = ((16, 32), (64, 128), (256, 512))
+    VARIANCE = (0.1, 0.2)
+
+    def __init__(self, model_path: str | Path):
+        self.sess = make_session(model_path)
+        self.input_name = self.sess.get_inputs()[0].name
+        self._priors: dict[tuple[int, int], np.ndarray] = {}
+
+    def _anchors(self, h: int, w: int) -> np.ndarray:
+        key = (h, w)
+        if key not in self._priors:
+            levels = []
+            for step, sizes in zip(self.STEPS, self.MIN_SIZES):
+                fh, fw = int(np.ceil(h / step)), int(np.ceil(w / step))
+                ys, xs = np.meshgrid(np.arange(fh), np.arange(fw), indexing="ij")
+                cx = np.repeat(((xs + 0.5) * step / w)[..., None], len(sizes), axis=-1)
+                cy = np.repeat(((ys + 0.5) * step / h)[..., None], len(sizes), axis=-1)
+                sw = np.broadcast_to(np.array(sizes, np.float32) / w, cx.shape)
+                sh = np.broadcast_to(np.array(sizes, np.float32) / h, cx.shape)
+                levels.append(np.stack([cx, cy, sw, sh], axis=-1).reshape(-1, 4))
+            if len(self._priors) > 8:
+                self._priors.clear()
+            self._priors[key] = np.concatenate(levels).astype(np.float32)
+        return self._priors[key]
+
+    def run(self, img: np.ndarray, thresh: float) -> tuple[np.ndarray, np.ndarray]:
+        h, w = img.shape[:2]
+        x = (img.astype(np.float32) - np.array([104, 117, 123], np.float32)).transpose(2, 0, 1)[None]
+        loc, conf, lm = (o[0] for o in self.sess.run(None, {self.input_name: np.ascontiguousarray(x)}))
+        scores = conf[:, 1]
+        keep = np.where(scores >= thresh)[0]
+        if len(keep) == 0:
+            return np.zeros((0, 5), np.float32), np.zeros((0, 5, 2), np.float32)
+        pr = self._anchors(h, w)[keep]
+        loc, lm = loc[keep], lm[keep].reshape(-1, 5, 2)
+        v0, v1 = self.VARIANCE
+        c = pr[:, :2] + loc[:, :2] * v0 * pr[:, 2:]
+        s = pr[:, 2:] * np.exp(loc[:, 2:] * v1)
+        scale = np.array([w, h], np.float32)
+        boxes = np.concatenate([(c - s / 2) * scale, (c + s / 2) * scale, scores[keep, None]], axis=1)
+        pts = (pr[:, None, :2] + lm * v0 * pr[:, None, 2:]) * scale
+        return boxes.astype(np.float32), pts.astype(np.float32)
+
+
+def make_detector(kind: str, model_path: str | Path) -> SCRFD | RetinaFace:
+    return RetinaFace(model_path) if kind == "retinaface" else SCRFD(model_path)
+
+
 def nms(dets: np.ndarray, iou_thr: float = 0.4, contain_thr: float = 0.7) -> np.ndarray:
     """スコア順に残し、重なり（IoU）か包含が大きいものを消す。残したインデックスを返す。"""
     if len(dets) == 0:
@@ -93,8 +145,8 @@ def _tiles(w: int, h: int, tile: int, step: int) -> Iterator[tuple[int, int]]:
         ty += step
 
 
-def detect_faces(img: np.ndarray, model: SCRFD, *, thresh: float = 0.3, high_precision: bool = True,
-                 progress: Callable[[float], None] | None = None) -> list[dict]:
+def detect_faces(img: np.ndarray, model: SCRFD | RetinaFace, *, thresh: float = 0.3, high_precision: bool = True,
+                 progress: Callable[[int, int, str, int], None] | None = None) -> list[dict]:
     """顔を検出して [{box, score, kps}] を返す（座標は元画像）。"""
     h0, w0 = img.shape[:2]
     s0 = min(1.0, MAX_WORK_SIDE / max(h0, w0))
@@ -109,12 +161,17 @@ def detect_faces(img: np.ndarray, model: SCRFD, *, thresh: float = 0.3, high_pre
     done = 0
     all_d, all_k = [], []
 
-    def collect(d: np.ndarray, k: np.ndarray) -> None:
+    def collect(d: np.ndarray, k: np.ndarray, label: str) -> None:
+        nonlocal done
         keep = nms(d, 0.4)
         all_d.append(d[keep])
         all_k.append(k[keep])
+        done += 1
+        if progress:
+            merged = np.concatenate(all_d)
+            progress(done, total, label, int(len(nms(merged[merged[:, 4] >= 0.4], 0.35, 0.7))))
 
-    for sc in scales:
+    for i, sc in enumerate(scales, 1):
         im = work if sc == 1.0 else cv2.resize(work, (max(32, round(w * sc)), max(32, round(h * sc))),
                                                interpolation=cv2.INTER_AREA)
         fx, fy = im.shape[1] / w, im.shape[0] / h
@@ -123,11 +180,8 @@ def detect_faces(img: np.ndarray, model: SCRFD, *, thresh: float = 0.3, high_pre
         d[:, [1, 3]] /= fy
         k[:, :, 0] /= fx
         k[:, :, 1] /= fy
-        collect(d, k)
-        done += 1
-        if progress:
-            progress(done / total)
-    for x0, y0 in tiles:
+        collect(d, k, f"画像全体を{sc:g}倍で検出（{i}/{len(scales)}）")
+    for j, (x0, y0) in enumerate(tiles, 1):
         crop = work[y0:y0 + tile, x0:x0 + tile]
         if up != 1.0:
             crop = cv2.resize(crop, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
@@ -138,10 +192,7 @@ def detect_faces(img: np.ndarray, model: SCRFD, *, thresh: float = 0.3, high_pre
         d[:, [1, 3]] += y0
         k[:, :, 0] += x0
         k[:, :, 1] += y0
-        collect(d, k)
-        done += 1
-        if progress:
-            progress(done / total)
+        collect(d, k, f"タイル {j}/{len(tiles)}（{tile}px四方を{up:g}倍に拡大）")
 
     dets = np.concatenate(all_d) if all_d else np.zeros((0, 5), np.float32)
     kps = np.concatenate(all_k) if all_k else np.zeros((0, 5, 2), np.float32)
@@ -160,7 +211,7 @@ def detect_faces(img: np.ndarray, model: SCRFD, *, thresh: float = 0.3, high_pre
     return faces
 
 
-def landmarks_for_box(img: np.ndarray, model: SCRFD, box: list[float]) -> list[list[float]] | None:
+def landmarks_for_box(img: np.ndarray, model: SCRFD | RetinaFace, box: list[float]) -> list[list[float]] | None:
     """手で追加した枠などの、目・鼻・口の位置を周辺を拡大して探す。見つからなければ None。"""
     h0, w0 = img.shape[:2]
     x1, y1, x2, y2 = box

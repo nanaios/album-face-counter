@@ -60,31 +60,36 @@ class Recognizer:
         x = faces[..., ::-1] if self.rgb else faces
         x = (x.astype(np.float32) - 127.5) / 127.5
         x = np.ascontiguousarray(x.transpose(0, 3, 1, 2))
-        out = []
-        for i in range(0, len(x), 16):
-            out.append(self.sess.run(None, {self.input_name: x[i:i + 16]})[0])
-        return np.concatenate(out).reshape(len(x), -1)
+        return self.sess.run(None, {self.input_name: x})[0].reshape(len(x), -1)
 
-    def embed(self, faces112: list[np.ndarray]) -> np.ndarray:
-        """左右反転した顔とも平均をとり、長さ1に正規化した特徴ベクトルを返す。"""
+    def embed(self, faces112: list[np.ndarray], progress: Callable[[int, int], None] | None = None) -> np.ndarray:
+        """左右反転した顔とも平均をとり、長さ1に正規化した特徴ベクトルを返す。progress(処理済み, 全体)。"""
         if not faces112:
             return np.zeros((0, 512), np.float32)
         arr = np.stack(faces112)
-        e = self._forward(arr) + self._forward(arr[:, :, ::-1])
+        out = []
+        for i in range(0, len(arr), 16):
+            b = arr[i:i + 16]
+            out.append(self._forward(b) + self._forward(b[:, :, ::-1]))
+            if progress:
+                progress(min(i + 16, len(arr)), len(arr))
+        e = np.concatenate(out)
         return (e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)).astype(np.float32)
 
 
 class FaceEmbedder:
-    """ArcFace と AdaFace の2つで特徴を出し、類似度は2つの平均を使う。"""
+    """1つ以上の認識モデルで特徴を出す。類似度は各モデルのコサイン類似度の平均になる。"""
 
-    def __init__(self, arcface_path: str | Path, adaface_path: str | Path):
-        self.models = [Recognizer(arcface_path, rgb=True), Recognizer(adaface_path, rgb=False)]
+    def __init__(self, parts: list[tuple[str | Path, bool, str]]):
+        """parts: [(モデルのパス, RGB入力か, 表示名)]"""
+        self.models = [(Recognizer(path, rgb=rgb), name) for path, rgb, name in parts]
 
-    def embed(self, faces112: list[np.ndarray], progress: Callable[[float], None] | None = None) -> np.ndarray:
-        """戻り値は 2つのベクトルを連結して√2で割ったもの（内積＝2モデルのコサイン類似度の平均）。"""
+    def embed(self, faces112: list[np.ndarray],
+              progress: Callable[[int, int, str, int, int], None] | None = None) -> np.ndarray:
+        """戻り値は各モデルのベクトルを連結して√(モデル数)で割ったもの（内積＝コサイン類似度の平均）。
+        progress(モデル番号, モデル数, モデル名, 処理済み, 全体)"""
         parts = []
-        for i, m in enumerate(self.models):
-            parts.append(m.embed(faces112))
-            if progress:
-                progress((i + 1) / len(self.models))
+        for i, (m, name) in enumerate(self.models):
+            cb = (lambda d, t, i=i, name=name: progress(i, len(self.models), name, d, t)) if progress else None
+            parts.append(m.embed(faces112, cb))
         return (np.concatenate(parts, axis=1) / np.sqrt(len(parts))).astype(np.float32)

@@ -24,12 +24,13 @@ def _free_port(host: str, preferred: int) -> int:
         return s.getsockname()[1]
 
 
-def _download_with_log() -> None:
-    def prog(key: str, done: int, total: int) -> None:
+def _download_with_log(keys: list[str]) -> None:
+    def prog(key: str, done: int, total: int, speed: float) -> None:
         pct = done * 100 // max(1, total)
-        print(f"\r  {models.MODELS[key].label}: {pct:3d}% ({done / 1e6:.0f}/{total / 1e6:.0f} MB)", end="", flush=True)
+        print(f"\r  {models.MODELS[key].label}: {pct:3d}% ({done / 1e6:.0f}/{total / 1e6:.0f} MB, {speed / 1e6:.1f} MB/s)",
+              end="", flush=True)
 
-    todo = models.missing()
+    todo = models.missing(keys)
     if not todo:
         print("モデルはすべてそろっています。")
         return
@@ -45,17 +46,20 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host", default="127.0.0.1", help="待ち受けるアドレス（既定: 127.0.0.1 = このPCだけ）")
     p.add_argument("--port", type=int, default=8765, help="ポート番号（使用中なら空いている番号を自動で選択）")
     p.add_argument("--no-browser", action="store_true", help="起動時にブラウザを開かない")
-    p.add_argument("--download-models", action="store_true", help="モデルをダウンロードして終了")
+    p.add_argument("--download-models", nargs="?", const="default", choices=["default", "all"],
+                   help="モデルをダウンロードして終了（default=おすすめ設定の分だけ、all=選べるモデルすべて）")
     p.add_argument("--check-models", action="store_true", help="保存済みモデルのチェックサムを確認して終了")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = p.parse_args(argv)
 
     if args.download_models:
         print(f"モデルの保存先: {models.model_dir()}")
-        _download_with_log()
+        keys = list(models.MODELS) if args.download_models == "all" else \
+            models.needed(models.DEFAULT_DETECTOR, models.DEFAULT_RECOGNIZER)
+        _download_with_log(keys)
         return
     if args.check_models:
-        res = models.verify_all()
+        res = models.verify()
         for k, ok in res.items():
             print(f"  {models.MODELS[k].label}: {'OK' if ok else '未取得または破損'}")
         sys.exit(0 if all(res.values()) else 1)

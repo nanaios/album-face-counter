@@ -60,6 +60,8 @@
     const s = arr.slice().sort((a, b) => a - b);
     return s[Math.floor(s.length / 2)];
   }
+  const fmtSec = (s) => (s >= 60 ? `${Math.floor(s / 60)}分${pad2(Math.round(s % 60))}秒` : `${Math.round(s)}秒`);
+  const fmtMB = (b) => (b >= 1e6 ? `${Math.round(b / 1e6)}MB` : `${Math.max(1, Math.round(b / 1e3))}KB`);
   const bw = (f) => f.box[2] - f.box[0];
   const bh = (f) => f.box[3] - f.box[1];
   const bsize = (f) => Math.max(bw(f), bh(f));
@@ -70,15 +72,20 @@
     const d = await crypto.subtle.digest('SHA-1', buf);
     return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
+  function loadPrefs() { try { return JSON.parse(localStorage.getItem('afc:prefs') || '{}'); } catch (e) { return {}; } }
+  function savePrefs(p) { try { localStorage.setItem('afc:prefs', JSON.stringify({ ...loadPrefs(), ...p })); } catch (e) { /* ignore */ } }
 
   // ================================================================ state
   const S = {
     image: null,        // {image_id, name, width, height, sha1, url}
-    faces: [],          // {id, box, score, kps, kind:'face'|'noface', status:'ok'|'check'|'excluded', manual}
+    faces: [],          // {id, box, score, kps, kind:'face'|'noface', status:'ok'|'check'|'excluded', manual, override}
     nextManualId: 100000,
+    areas: [],          // 除外エリア {id, box}
+    nextAreaId: 1,
     groups: null,       // [{id, name, faces:[faceId], special?}]
     nextGroupId: 1,
     classifiedSig: null,
+    settings: { detector: null, recognizer: null },
   };
   let file = null;      // 選択中の画像ファイル（サーバーが再起動したときの再アップロード用）
   let fileSha1 = null;
@@ -86,30 +93,78 @@
   const view = { scale: 1, tx: 0, ty: 0, fitted: false };
   let mode = 'select';
   let popFaceId = null;
+  let popAreaId = null;
   const selected = new Set();
   const thumbs = new Map();
-  let defaults = { ok_score: 0.6, check_score: 0.4, threshold: 0.3 };
+  let status = null;    // /api/status の内容
+  let defaults = { ok_score: 0.6, check_score: 0.4, threshold: 0.3, detector: 'scrfd_10g', recognizer: 'arc_ada' };
 
-  const countedFaces = () => S.faces.filter((f) => f.status !== 'excluded');
+  const inArea = (f) => S.areas.some((a) => bcx(f) >= a.box[0] && bcx(f) <= a.box[2] && bcy(f) >= a.box[1] && bcy(f) <= a.box[3]);
+  const areaExcluded = (f) => !f.manual && !f.override && inArea(f);
+  const isCounted = (f) => f.status !== 'excluded' && !areaExcluded(f);
+  const countedFaces = () => S.faces.filter(isCounted);
   const faceById = (id) => S.faces.find((f) => f.id === id);
   const countedSig = () => countedFaces().filter((f) => f.kind === 'face').map((f) => f.id).sort((a, b) => a - b).join(',');
+  const detLabel = (k) => ((status && status.detectors.find((d) => d.key === k)) || { label: k || '-' }).label;
+  const recLabel = (k) => ((status && status.recognizers.find((d) => d.key === k)) || { label: k || '-' }).label;
 
   // ================================================================ navigation
   function showView(name) {
     document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
     closePopover();
+    closeAreaPop();
     if (name === 'review') requestAnimationFrame(() => { if (!view.fitted) fit(); renderBoxes(); });
     if (name === 'persons') renderPersons();
   }
   function enableTabs() {
-    document.querySelector('.tab[data-view="review"]').disabled = !S.image || !S.faces;
+    document.querySelector('.tab[data-view="review"]').disabled = !S.image;
     document.querySelector('.tab[data-view="persons"]').disabled = !S.image;
     $('btnSaveProject').hidden = !S.image;
+    $('btnPrint').hidden = !S.image;
     $('btnLoadProject').hidden = false;
     $('imageName').textContent = S.image ? S.image.name : '';
   }
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { if (!t.disabled) showView(t.dataset.view); }));
+
+  // ================================================================ progress (shared)
+  const ICON = { done: '✓', error: '!', running: '', pending: '', skipped: '–' };
+  function renderSteps(list, steps) {
+    list.textContent = '';
+    for (const s of steps || []) {
+      const li = el('li', s.state);
+      li.append(el('span', 'ic', ICON[s.state] || ''), el('span', 'lb', s.label), el('span', 'dt', s.detail || (s.state === 'pending' ? '待機中' : '')));
+      let tm = '';
+      if (s.state === 'done' && s.seconds != null) tm = fmtSec(s.seconds);
+      else if (s.state === 'running') tm = s.eta != null ? `残り約${fmtSec(s.eta)}` : (s.seconds != null ? fmtSec(s.seconds) : '');
+      li.append(el('span', 'tm', tm));
+      if (s.state === 'running') {
+        const mini = el('div', 'mini');
+        const bar = el('div');
+        bar.style.width = Math.round((s.progress || 0) * 100) + '%';
+        mini.append(bar);
+        li.append(mini);
+      }
+      list.append(li);
+    }
+  }
+  function showProgress(j, text) {
+    $('progressBox').hidden = false;
+    if (j) {
+      const pct = Math.round(clamp(j.progress, 0, 1) * 100);
+      // 詳しい内容は下の段階リストに出すので、上の行は段階名だけにする
+      const run = (j.steps || []).find((s) => s.state === 'running');
+      $('progressStage').textContent = text || `${pct}%　${run ? run.label : j.stage}`;
+      $('progressFill').style.width = pct + '%';
+      $('progressTime').textContent = j.elapsed != null ? `経過 ${fmtSec(j.elapsed)}` : '';
+      renderSteps($('progressSteps'), j.steps);
+    } else {
+      $('progressStage').textContent = text || '';
+      $('progressFill').style.width = '0%';
+      $('progressTime').textContent = '';
+      $('progressSteps').textContent = '';
+    }
+  }
 
   // ================================================================ start view
   const drop = $('drop');
@@ -118,6 +173,49 @@
   ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) chooseFile(f); });
   $('optThreshold').addEventListener('input', (e) => { $('optThresholdVal').textContent = Number(e.target.value).toFixed(2); });
+
+  function fillModelSelects() {
+    if (!status) return;
+    const prefs = loadPrefs();
+    const fill = (sel, list, value) => {
+      sel.textContent = '';
+      for (const o of list) {
+        const opt = el('option', '', o.label + (o.present ? '' : `（初回 ${fmtMB(o.download)}）`));
+        opt.value = o.key;
+        sel.append(opt);
+      }
+      sel.value = list.some((o) => o.key === value) ? value : list[0].key;
+    };
+    fill($('optDetector'), status.detectors, prefs.detector || defaults.detector);
+    fill($('optRecognizer'), status.recognizers, prefs.recognizer || defaults.recognizer);
+    fill($('pRecognizer'), status.recognizers, S.settings.recognizer || $('optRecognizer').value);
+    updateModelInfo();
+  }
+  function updateModelInfo() {
+    if (!status) return;
+    const d = status.detectors.find((o) => o.key === $('optDetector').value);
+    const classify = $('optClassify').checked;
+    const r = classify ? status.recognizers.find((o) => o.key === $('optRecognizer').value) : null;
+    $('optRecognizer').disabled = !classify;
+    const need = (d.present ? 0 : d.download) + (r && !r.present ? r.download : 0);
+    const parts = [`検出：${d.note}`];
+    if (r) parts.push(`特徴：${r.note}`);
+    parts.push(need ? `この組み合わせは初回に約${fmtMB(need)}をダウンロードします。` : 'モデルはダウンロード済みです。');
+    $('modelInfo').textContent = parts.join('　');
+  }
+  $('optDetector').addEventListener('change', () => { savePrefs({ detector: $('optDetector').value }); updateModelInfo(); });
+  $('optRecognizer').addEventListener('change', () => { savePrefs({ recognizer: $('optRecognizer').value }); updateModelInfo(); });
+  $('optClassify').addEventListener('change', updateModelInfo);
+  async function refreshStatus() {
+    try {
+      status = await api('/api/status');
+      defaults = { ...defaults, ...(status.defaults || {}) };
+      fillModelSelects();
+      $('modelNote').textContent = `画像はこのPCの中だけで処理されます（外部には送信しません）。モデルの保存先：${status.model_dir}`;
+    } catch (e) {
+      $('modelNote').textContent = 'サーバーに接続できません。album-face-counter を起動し直してください。';
+    }
+  }
 
   async function chooseFile(f) {
     if (!f.type.startsWith('image/') && !/\.(jpe?g|png|webp|bmp)$/i.test(f.name)) { toast('画像ファイルを選んでください', true); return; }
@@ -137,6 +235,7 @@
     const fd = new FormData();
     fd.append('file', file, file.name);
     const info = await api('/api/images', { method: 'POST', body: fd });
+    if (!S.image || S.image.sha1 !== info.sha1) { S.areas = []; S.nextAreaId = 1; }
     S.image = { ...info, url: `/api/images/${info.image_id}/image.jpg?t=${Date.now()}` };
     await Promise.all([loadImg($('mainImg'), S.image.url), loadImg($('miniImg'), S.image.url)]);
     $('mainImg').style.width = info.width + 'px';
@@ -157,40 +256,39 @@
       if (onProgress) onProgress(j);
       if (j.status === 'done') return j.result;
       if (j.status === 'error') throw new Error(j.error || '処理に失敗しました');
-      await sleep(500);
+      await sleep(400);
     }
-  }
-  function showProgress(stage, p, t0) {
-    $('progressBox').hidden = false;
-    $('progressStage').textContent = stage;
-    $('progressFill').style.width = Math.round(clamp(p, 0, 1) * 100) + '%';
-    $('progressTime').textContent = t0 ? Math.round((Date.now() - t0) / 1000) + '秒' : '';
   }
 
   $('btnAnalyze').addEventListener('click', async () => {
     if (!file) return;
     const b = $('btnAnalyze');
     b.disabled = true;
-    const t0 = Date.now();
+    let last = null;
     try {
-      showProgress('画像を読み込み中', 0.01, t0);
+      showProgress(null, '画像を読み込み中');
       await uploadImage();
+      const classify = $('optClassify').checked;
       const precision = document.querySelector('input[name="precision"]:checked').value;
       const { job_id } = await postJSON('/api/analyze', {
         image_id: S.image.image_id,
         threshold: Number($('optThreshold').value),
         high_precision: precision === 'high',
-        classify: $('optClassify').checked,
+        classify,
+        detector: $('optDetector').value,
+        recognizer: $('optRecognizer').value,
       });
-      const res = await pollJob(job_id, (j) => showProgress(j.stage, j.progress, t0));
+      const res = await pollJob(job_id, (j) => { last = j; showProgress(j); });
       applyAnalysis(res);
-      showProgress(`完了（${res.seconds}秒）`, 1, null);
+      showProgress({ ...last, progress: 1, stage: '完了', steps: last ? last.steps.map((s) => (s.state === 'running' ? { ...s, state: 'done' } : s)) : [] },
+        `完了（${fmtSec(res.seconds)}）　合計 ${countedFaces().length}人`);
       enableTabs();
       saveLocalNow();
+      refreshStatus();
       showView('review');
       toast(`${countedFaces().length}人を数えました`);
     } catch (e) {
-      showProgress('エラー：' + e.message, 0, null);
+      if (last) showProgress(last, 'エラー：' + e.message); else showProgress(null, 'エラー：' + e.message);
       toast(e.message, true);
     } finally {
       b.disabled = false;
@@ -199,12 +297,14 @@
 
   function applyAnalysis(res) {
     S.faces = res.faces.map((f) => ({
-      id: f.id, box: f.box, score: f.score, kps: f.kps, kind: 'face', manual: false,
+      id: f.id, box: f.box, score: f.score, kps: f.kps, kind: 'face', manual: false, override: false,
       status: f.score >= defaults.ok_score ? 'ok' : f.score >= defaults.check_score ? 'check' : 'excluded',
     }));
     S.nextManualId = 100000;
     S.groups = null;
     S.classifiedSig = null;
+    S.settings = { detector: res.detector, recognizer: res.recognizer || $('optRecognizer').value };
+    $('pRecognizer').value = S.settings.recognizer;
     if (res.classification) applyClassification(res.classification);
     selected.clear();
     renumber();
@@ -225,13 +325,23 @@
     c.sort((a, b) => Math.floor(bcy(a) / band) - Math.floor(bcy(b) / band) || bcx(a) - bcx(b));
     numbers = new Map(c.map((f, i) => [f.id, i + 1]));
   }
-  function updateCounts() {
+  function tally() {
     const c = countedFaces();
-    $('cTotal').textContent = c.length;
-    $('cOk').textContent = c.filter((f) => f.kind === 'face' && f.status === 'ok').length;
-    $('cCheck').textContent = c.filter((f) => f.kind === 'face' && f.status === 'check').length;
-    $('cNoface').textContent = c.filter((f) => f.kind === 'noface').length;
-    $('cExcluded').textContent = S.faces.length - c.length;
+    return {
+      total: c.length,
+      ok: c.filter((f) => f.kind === 'face' && f.status === 'ok').length,
+      check: c.filter((f) => f.kind === 'face' && f.status === 'check').length,
+      noface: c.filter((f) => f.kind === 'noface').length,
+      excluded: S.faces.length - c.length,
+    };
+  }
+  function updateCounts() {
+    const t = tally();
+    $('cTotal').textContent = t.total;
+    $('cOk').textContent = t.ok;
+    $('cCheck').textContent = t.check;
+    $('cNoface').textContent = t.noface;
+    $('cExcluded').textContent = t.excluded;
   }
   function changed() {
     renumber();
@@ -247,6 +357,7 @@
   const mainImg = $('mainImg');
   const svg = $('mainSvg');
   const pop = $('popover');
+  const areaPop = $('areaPop');
 
   function fitScale() {
     const r = viewport.getBoundingClientRect();
@@ -256,6 +367,7 @@
     stage.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`;
     updateLabels();
     positionPopover();
+    positionAreaPop();
   }
   function fit() {
     if (!S.image) return;
@@ -293,6 +405,7 @@
     view.ty = r.height / 2 - bcy(f) * view.scale;
     applyView();
   }
+  const boxClass = (f) => `box ${areaExcluded(f) ? 'st-area' : 'st-' + f.status} k-${f.kind}${f.id === popFaceId ? ' focus' : ''}`;
 
   function renderBoxes() {
     if (!S.image) return;
@@ -302,23 +415,29 @@
     svg.setAttribute('height', H);
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
     svg.textContent = '';
+    const ga = svgEl('g', {});
     const gb = svgEl('g', {});
     const gl = svgEl('g', {});
+    for (const a of S.areas) {
+      const [x1, y1, x2, y2] = a.box;
+      ga.append(svgEl('rect', { x: x1, y: y1, width: x2 - x1, height: y2 - y1, 'data-area': a.id,
+        class: 'area' + (a.id === popAreaId ? ' focus' : '') }));
+      const t = svgEl('text', { x: x1, y: y1, 'data-y': y1, 'data-dy': -3, class: 'area-lbl' });
+      t.textContent = '除外エリア';
+      gl.append(t);
+    }
     const showNums = $('optNumbers').checked;
     const order = S.faces.slice().sort((a, b) => bw(b) * bh(b) - bw(a) * bh(a));
     for (const f of order) {
       const [x1, y1, x2, y2] = f.box;
-      gb.append(svgEl('rect', {
-        x: x1, y: y1, width: x2 - x1, height: y2 - y1, 'data-id': f.id,
-        class: `box st-${f.status} k-${f.kind}${f.id === popFaceId ? ' focus' : ''}`,
-      }));
-      if (showNums && f.status !== 'excluded') {
-        const t = svgEl('text', { x: x1, y: y1, 'data-y': y1, class: 'lbl ' + (f.kind === 'noface' ? 'noface' : f.status) });
+      gb.append(svgEl('rect', { x: x1, y: y1, width: x2 - x1, height: y2 - y1, 'data-id': f.id, class: boxClass(f) }));
+      if (showNums && isCounted(f)) {
+        const t = svgEl('text', { x: x1, y: y1, 'data-y': y1, 'data-dy': -3, class: 'lbl ' + (f.kind === 'noface' ? 'noface' : f.status) });
         t.textContent = numbers.get(f.id);
         gl.append(t);
       }
     }
-    svg.append(gb, gl);
+    svg.append(ga, gb, gl);
     svg.classList.toggle('hide-ex', !$('optShowExcluded').checked);
     updateLabels();
   }
@@ -329,12 +448,10 @@
     svg.style.setProperty('--sw2', 4 * k + 'px');
     svg.style.setProperty('--dash-ex', `${5 * k}px ${4 * k}px`);
     svg.style.setProperty('--dash-no', `${8 * k}px ${5 * k}px`);
-    const fs = 13 / view.scale;
-    const sw = 3 / view.scale;
-    svg.querySelectorAll('.lbl').forEach((t) => {
-      t.setAttribute('font-size', fs);
-      t.setAttribute('stroke-width', sw);
-      t.setAttribute('y', Number(t.dataset.y) - 3 / view.scale);
+    svg.querySelectorAll('.lbl, .area-lbl').forEach((t) => {
+      t.setAttribute('font-size', 13 * k);
+      t.setAttribute('stroke-width', 3 * k);
+      t.setAttribute('y', Number(t.dataset.y) + Number(t.dataset.dy) * k);
     });
   }
 
@@ -343,11 +460,12 @@
     if (!S.image || e.button !== 0) return;
     viewport.setPointerCapture(e.pointerId);
     const p = toImage(e);
-    const target = e.target.closest ? e.target.closest('rect.box') : null;
+    const face = e.target.closest ? e.target.closest('rect.box') : null;
+    const area = e.target.closest ? e.target.closest('rect.area') : null;
     drag = { sx: e.clientX, sy: e.clientY, tx: view.tx, ty: view.ty, moved: false, p0: p,
-      targetId: target ? Number(target.dataset.id) : null, draw: null };
+      faceId: face ? Number(face.dataset.id) : null, areaId: area ? Number(area.dataset.area) : null, draw: null };
     if (mode !== 'select') {
-      drag.draw = svgEl('rect', { class: 'drawing', x: p.x, y: p.y, width: 0, height: 0 });
+      drag.draw = svgEl('rect', { class: 'drawing' + (mode === 'area' ? ' area-draw' : ''), x: p.x, y: p.y, width: 0, height: 0 });
       svg.append(drag.draw);
     }
   });
@@ -379,12 +497,13 @@
       if (cancelled) return;
       const p = toImage(e);
       const box = [Math.min(p.x, d.p0.x), Math.min(p.y, d.p0.y), Math.max(p.x, d.p0.x), Math.max(p.y, d.p0.y)].map((v) => Math.round(v * 10) / 10);
-      if (box[2] - box[0] >= 6 && box[3] - box[1] >= 6) addManual(box, mode === 'add-noface' ? 'noface' : 'face');
+      if (box[2] - box[0] < 6 || box[3] - box[1] < 6) return;
+      if (mode === 'area') addArea(box);
+      else addManual(box, mode === 'add-noface' ? 'noface' : 'face');
       return;
     }
     if (!cancelled && !d.moved) {
-      if (d.targetId != null) openPopover(d.targetId);
-      else closePopover();
+      if (d.faceId != null) { closeAreaPop(); openPopover(d.faceId); } else if (d.areaId != null) { closePopover(); openAreaPop(d.areaId); } else { closePopover(); closeAreaPop(); }
     }
   }
   viewport.addEventListener('pointerup', (e) => endDrag(e, false));
@@ -403,7 +522,7 @@
     mode = m;
     document.querySelectorAll('.mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
     viewport.className = 'viewport mode-' + m;
-    if (m !== 'select') closePopover();
+    if (m !== 'select') { closePopover(); closeAreaPop(); }
   }
   document.querySelectorAll('.mode').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
   $('btnFit').addEventListener('click', fit);
@@ -415,22 +534,69 @@
   $('btnNextCheck').addEventListener('click', nextCheck);
 
   function addManual(box, kind) {
-    const f = { id: S.nextManualId++, box, score: null, kps: null, kind, status: 'ok', manual: true };
-    S.faces.push(f);
+    S.faces.push({ id: S.nextManualId++, box, score: null, kps: null, kind, status: 'ok', manual: true, override: false });
     changed();
     toast(kind === 'noface' ? '「顔が見えない人」を追加しました' : '顔の枠を追加しました');
   }
 
-  // ---- popover
-  const curState = (f) => (f.status === 'excluded' ? 'excluded' : f.kind === 'noface' ? 'noface' : f.status);
+  // ---- exclusion areas
+  function addArea(box) {
+    const before = countedFaces().length;
+    S.areas.push({ id: S.nextAreaId++, box });
+    changed();
+    toast(`除外エリアを追加しました（${before - countedFaces().length}件を除外）`);
+  }
+  const facesInArea = (a) => S.faces.filter((f) => !f.manual && !f.override && bcx(f) >= a.box[0] && bcx(f) <= a.box[2] && bcy(f) >= a.box[1] && bcy(f) <= a.box[3]);
+  function openAreaPop(id) {
+    const a = S.areas.find((x) => x.id === id);
+    if (!a) return;
+    popAreaId = id;
+    areaPop.hidden = false;
+    $('areaInfo').textContent = `${facesInArea(a).length}件を除外中`;
+    svg.querySelectorAll('rect.area').forEach((r) => r.classList.toggle('focus', Number(r.dataset.area) === id));
+    positionAreaPop();
+  }
+  function closeAreaPop() {
+    if (popAreaId == null) return;
+    popAreaId = null;
+    areaPop.hidden = true;
+    svg.querySelectorAll('rect.area.focus').forEach((r) => r.classList.remove('focus'));
+  }
+  function positionAreaPop() {
+    if (popAreaId == null) return;
+    const a = S.areas.find((x) => x.id === popAreaId);
+    if (!a) { closeAreaPop(); return; }
+    const vr = $('viewer').getBoundingClientRect();
+    const w = areaPop.offsetWidth || 230;
+    const x2 = a.box[2] * view.scale + view.tx;
+    const y1 = a.box[1] * view.scale + view.ty;
+    areaPop.style.left = clamp(x2 + 10, 6, vr.width - w - 6) + 'px';
+    areaPop.style.top = clamp(y1, 6, Math.max(6, vr.height - areaPop.offsetHeight - 6)) + 'px';
+  }
+  function deleteArea() {
+    if (popAreaId == null) return;
+    const before = countedFaces().length;
+    S.areas = S.areas.filter((a) => a.id !== popAreaId);
+    closeAreaPop();
+    changed();
+    toast(`除外エリアを削除しました（${countedFaces().length - before}件が数に戻りました）`);
+  }
+  $('btnAreaDelete').addEventListener('click', deleteArea);
+
+  // ---- face popover
+  const curState = (f) => (f.status === 'excluded' || areaExcluded(f) ? 'excluded' : f.kind === 'noface' ? 'noface' : f.status);
   function openPopover(id) {
     const f = faceById(id);
     if (!f) return;
     popFaceId = id;
     pop.hidden = false;
     drawPreview(f);
-    $('popTitle').textContent = f.status === 'excluded' ? '除外中' : 'No.' + numbers.get(id);
+    $('popTitle').textContent = isCounted(f) ? 'No.' + numbers.get(id) : '除外中';
     $('popScore').textContent = f.manual ? '手で追加' : 'スコア ' + f.score.toFixed(2);
+    const note = $('popNote');
+    if (areaExcluded(f)) { note.hidden = false; note.textContent = '除外エリアの中にあります。「確実」か「要確認」を選ぶと、この顔だけ数に入れます。'; }
+    else if (f.override && inArea(f) && isCounted(f)) { note.hidden = false; note.textContent = '除外エリアの中ですが、この顔は個別に数に入れています。'; }
+    else note.hidden = true;
     pop.querySelectorAll('[data-set]').forEach((b) => b.classList.toggle('current', curState(f) === b.dataset.set));
     pop.querySelector('[data-set="delete"]').hidden = !f.manual;
     svg.querySelectorAll('rect.box').forEach((r) => r.classList.toggle('focus', Number(r.dataset.id) === id));
@@ -445,7 +611,7 @@
   function positionPopover() {
     if (popFaceId == null) return;
     const f = faceById(popFaceId);
-    if (!f) return closePopover();
+    if (!f) { closePopover(); return; }
     const vr = $('viewer').getBoundingClientRect();
     const x1 = f.box[0] * view.scale + view.tx;
     const x2 = f.box[2] * view.scale + view.tx;
@@ -469,7 +635,7 @@
     const k = c.width / s;
     ctx.strokeStyle = { ok: '#22c55e', check: '#ff9600', excluded: '#9aa0a6', noface: '#3ba1ff' }[curState(f)];
     ctx.lineWidth = 2;
-    ctx.setLineDash(f.kind === 'noface' || f.status === 'excluded' ? [6, 4] : []);
+    ctx.setLineDash(f.kind === 'noface' || !isCounted(f) ? [6, 4] : []);
     ctx.strokeRect((f.box[0] - sx) * k, (f.box[1] - sy) * k, bw(f) * k, bh(f) * k);
     ctx.setLineDash([]);
   }
@@ -484,9 +650,9 @@
       toast('枠を削除しました');
       return;
     }
-    if (v === 'excluded') f.status = 'excluded';
-    else if (v === 'noface') { f.kind = 'noface'; f.status = 'ok'; }
-    else { f.kind = 'face'; f.status = v; }
+    if (v === 'excluded') { f.status = 'excluded'; f.override = false; }
+    else if (v === 'noface') { f.kind = 'noface'; f.status = 'ok'; if (inArea(f)) f.override = true; }
+    else { f.kind = 'face'; f.status = v; if (inArea(f)) f.override = true; }
     changed();
     openPopover(f.id);
   }
@@ -498,32 +664,35 @@
     const cur = popFaceId != null && numbers.has(popFaceId) ? numbers.get(popFaceId) : 0;
     const next = list.find((f) => numbers.get(f.id) > cur) || list[0];
     setMode('select');
+    closeAreaPop();
     centerOn(next);
     openPopover(next.id);
   }
 
   document.addEventListener('keydown', (e) => {
+    if (!$('printDlg').hidden) { if (e.key === 'Escape') closePrintDlg(); return; }
     if (!$('view-review').classList.contains('active')) {
       if (e.key === 'Escape' && $('view-persons').classList.contains('active')) { selected.clear(); syncSel(); }
       return;
     }
-    if (e.target.matches('input, textarea')) return;
+    if (e.target.matches('input, textarea, select')) return;
     const k = e.key;
     if (popFaceId != null && ['1', '2', '3', '4'].includes(k)) { setState({ 1: 'ok', 2: 'check', 3: 'excluded', 4: 'noface' }[k]); e.preventDefault(); }
     else if (popFaceId != null && (k === 'Delete' || k === 'Backspace')) { setState('delete'); e.preventDefault(); }
-    else if (k === 'Escape') closePopover();
+    else if (popAreaId != null && (k === 'Delete' || k === 'Backspace')) { deleteArea(); e.preventDefault(); }
+    else if (k === 'Escape') { closePopover(); closeAreaPop(); }
     else if (k === 'Tab') { nextCheck(); e.preventDefault(); }
     else if (k === 'v' || k === 'V') setMode('select');
     else if (k === 'f' || k === 'F') setMode('add-face');
     else if (k === 'n' || k === 'N') setMode('add-noface');
+    else if (k === 'e' || k === 'E') setMode('area');
     else if (k === '0') fit();
     else if (k === '+' || k === ';') zoomCenter(1.4);
     else if (k === '-') zoomCenter(1 / 1.4);
   });
 
-  // ---- annotated image export
-  $('btnExportImage').addEventListener('click', () => {
-    if (!S.image) return;
+  // ---- annotated image (export / print)
+  function renderAnnotated() {
     const W = S.image.width;
     const H = S.image.height;
     const k = Math.max(W, H) <= 2600 ? 1.5 : 1;
@@ -561,17 +730,14 @@
       ctx.fillStyle = color(f);
       ctx.fillText(text, lx + 3, ly + 3);
     }
-    const nOk = counted.filter((f) => f.kind === 'face' && f.status === 'ok').length;
-    const nCheck = counted.filter((f) => f.kind === 'face' && f.status === 'check').length;
-    const nNo = counted.filter((f) => f.kind === 'noface').length;
+    const t = tally();
     const y = Math.round(H * k) + 14;
     let x = 24;
     const big = Math.round(34 * k / 1.5);
     ctx.font = `bold ${big}px ${FONT}`;
-    for (const [text, col] of [[`合計 ${counted.length}人`, '#ffffff'], [`■ 確実 ${nOk}`, '#28eb5a'],
-      [`■ 要確認 ${nCheck}`, '#ff9600'], [`┅ 顔が見えない人 ${nNo}`, '#50b4ff']]) {
-      if (text.includes('要確認') && !nCheck) continue;
-      if (text.includes('顔が見えない') && !nNo) continue;
+    for (const [text, col, show] of [[`合計 ${t.total}人`, '#ffffff', true], [`■ 確実 ${t.ok}`, '#28eb5a', true],
+      [`■ 要確認 ${t.check}`, '#ff9600', t.check > 0], [`┅ 顔が見えない人 ${t.noface}`, '#50b4ff', t.noface > 0]]) {
+      if (!show) continue;
       ctx.fillStyle = col;
       ctx.fillText(text, x, y);
       x += ctx.measureText(text).width + 26;
@@ -579,7 +745,12 @@
     ctx.font = `${Math.round(22 * k / 1.5)}px ${FONT}`;
     ctx.fillStyle = '#c8c8c8';
     ctx.fillText('※同じ人が複数の写真に写っている場合は、その回数分を数えています。', 24, y + Math.round(50 * k / 1.5));
-    c.toBlob((b) => { download(`${baseName()}_count_${counted.length}.jpg`, b); toast('画像を保存しました'); }, 'image/jpeg', 0.92);
+    return c;
+  }
+  $('btnExportImage').addEventListener('click', () => {
+    if (!S.image) return;
+    const n = countedFaces().length;
+    renderAnnotated().toBlob((b) => { download(`${baseName()}_count_${n}.jpg`, b); toast('画像を保存しました'); }, 'image/jpeg', 0.92);
   });
 
   // ================================================================ persons view
@@ -602,36 +773,43 @@
   const persons = () => (S.groups || []).filter((g) => !g.special && g.faces.length);
   const special = () => (S.groups || []).find((g) => g.special);
   const byNumber = (a, b) => (numbers.get(a) || 0) - (numbers.get(b) || 0);
+  const sortedPersons = () => persons().slice().sort((a, b) => b.faces.length - a.faces.length || a.id - b.id);
 
-  function thumbOf(f) {
-    const key = f.id + ':' + f.box.join(',') + ':' + f.kind;
+  function thumbOf(f, px) {
+    const size = px || 96;
+    const key = `${f.id}:${f.box.join(',')}:${f.kind}:${size}`;
     if (thumbs.has(key)) return thumbs.get(key);
     const c = document.createElement('canvas');
-    c.width = c.height = 96;
+    c.width = c.height = size;
     const ctx = c.getContext('2d');
     const s = bsize(f) * (f.kind === 'noface' ? 1.1 : 1.8);
     ctx.fillStyle = '#ddd';
-    ctx.fillRect(0, 0, 96, 96);
+    ctx.fillRect(0, 0, size, size);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(mainImg, bcx(f) - s / 2, bcy(f) - s / 2, s, s, 0, 0, 96, 96);
+    ctx.drawImage(mainImg, bcx(f) - s / 2, bcy(f) - s / 2, s, s, 0, 0, size, size);
     const url = c.toDataURL('image/jpeg', 0.85);
     thumbs.set(key, url);
     return url;
   }
 
-  function renderPersons() {
+  function renderPersons(keepNotice) {
     const wrap = $('groups');
     wrap.textContent = '';
-    const notice = $('personsNotice');
     if (!S.image) return;
-    if (!S.groups) {
-      notice.hidden = false;
-      notice.textContent = 'まだ人物ごとに分けていません。「自動で分類し直す」を押すと分類します。';
-    } else {
+    if (!keepNotice) {
+      $('personsSteps').textContent = '';
+      const notice = $('personsNotice');
+      if (!S.groups) {
+        notice.hidden = false;
+        $('personsNoticeText').textContent = 'まだ人物ごとに分けていません。特徴モデルを選んで「自動で分類し直す」を押すと分類します。';
+      } else {
+        const dirty = S.classifiedSig !== countedSig();
+        notice.hidden = !dirty;
+        if (dirty) $('personsNoticeText').textContent = '検出結果を変更しました。追加・復活した顔は「未分類」に入っています。「自動で分類し直す」で全体をやり直せます（付けた名前はリセットされます）。';
+      }
+    }
+    if (S.groups) {
       syncGroups();
-      const dirty = S.classifiedSig !== countedSig();
-      notice.hidden = !dirty;
-      if (dirty) notice.textContent = '検出結果を変更しました。追加・復活した顔は「未分類」に入っています。「自動で分類し直す」で全体をやり直せます（付けた名前はリセットされます）。';
       for (const g of S.groups) wrap.append(cardEl(g));
     }
     renderStats();
@@ -696,7 +874,7 @@
   function renderBars() {
     const box = $('bars');
     box.textContent = '';
-    const ps = persons().slice().sort((a, b) => b.faces.length - a.faces.length || a.id - b.id);
+    const ps = sortedPersons();
     const max = ps.length ? ps[0].faces.length : 1;
     for (const g of ps) {
       const row = el('div', 'barrow');
@@ -806,26 +984,36 @@
     reBtn.textContent = '自動で分類し直す';
     const faces = countedFaces().filter((f) => f.kind === 'face').map((f) => ({ id: f.id, box: f.box, kps: f.kps || null }));
     if (!faces.length) { toast('分類できる顔がありません', true); return; }
+    const recognizer = $('pRecognizer').value;
     reBtn.disabled = true;
-    const notice = $('personsNotice');
-    notice.hidden = false;
+    $('personsNotice').hidden = false;
+    $('personsNoticeText').textContent = `「${recLabel(recognizer)}」で分類しています`;
     try {
-      const res = await runClassify(faces, (j) => { notice.textContent = `${j.stage}（${Math.round(j.progress * 100)}%）`; });
+      const res = await runClassify(faces, recognizer, (j) => {
+        const run = (j.steps || []).find((s) => s.state === 'running');
+        $('personsNoticeText').textContent = `${Math.round(j.progress * 100)}%　${run ? run.label : j.stage}（経過 ${fmtSec(j.elapsed || 0)}）`;
+        renderSteps($('personsSteps'), j.steps);
+      });
       applyClassification(res);
+      S.settings.recognizer = recognizer;
       selected.clear();
-      renderPersons();
+      renderPersons(true);
+      $('personsNoticeText').textContent = `分類しました（${fmtSec(res.seconds)}・${recLabel(recognizer)}）`;
       saveLocalNow();
-      toast(`人物ごとに分けました（${res.seconds}秒）`);
+      refreshStatus();
+      toast(`人物ごとに分けました（${fmtSec(res.seconds)}）`);
     } catch (e) {
-      notice.textContent = 'エラー：' + e.message;
+      $('personsNoticeText').textContent = 'エラー：' + e.message;
       toast(e.message, true);
     } finally {
       reBtn.disabled = false;
     }
   });
-  async function runClassify(faces, onProgress) {
+  async function runClassify(faces, recognizer, onProgress) {
     const send = async () => {
-      const { job_id } = await postJSON('/api/classify', { image_id: S.image.image_id, faces });
+      const { job_id } = await postJSON('/api/classify', {
+        image_id: S.image.image_id, faces, recognizer, detector: S.settings.detector || defaults.detector,
+      });
       return pollJob(job_id, onProgress);
     };
     try {
@@ -834,7 +1022,9 @@
       if (e.status !== 404 || !file) throw e;
       // サーバーが再起動して画像を忘れていたら、送り直してもう一度
       const keep = { ...S.image };
+      const areas = S.areas;
       await uploadImage();
+      S.areas = areas;
       if (S.image.sha1 !== keep.sha1) throw new Error('画像が変わっています。最初からやり直してください。');
       return send();
     }
@@ -844,14 +1034,13 @@
   function csv(rows) {
     return '﻿' + rows.map((r) => r.map((v) => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\r\n');
   }
+  const numList = (ids) => ids.slice().sort(byNumber).map((id) => numbers.get(id)).join(' ');
   $('btnCsvPersons').addEventListener('click', () => {
     if (!S.groups) { toast('まだ人物ごとに分けていません', true); return; }
     const rows = [['人物', '回数', '番号']];
-    for (const g of persons().slice().sort((a, b) => b.faces.length - a.faces.length || a.id - b.id)) {
-      rows.push([g.name, g.faces.length, g.faces.slice().sort(byNumber).map((id) => numbers.get(id)).join(' ')]);
-    }
+    for (const g of sortedPersons()) rows.push([g.name, g.faces.length, numList(g.faces)]);
     const sp = special();
-    if (sp && sp.faces.length) rows.push([sp.name, sp.faces.length, sp.faces.slice().sort(byNumber).map((id) => numbers.get(id)).join(' ')]);
+    if (sp && sp.faces.length) rows.push([sp.name, sp.faces.length, numList(sp.faces)]);
     download(`${baseName()}_人物ごと.csv`, csv(rows), 'text/csv;charset=utf-8');
   });
   $('btnCsvFaces').addEventListener('click', () => {
@@ -927,13 +1116,129 @@
     c.toBlob((b) => { download(`${baseName()}_人物一覧.jpg`, b); toast('一覧画像を保存しました'); }, 'image/jpeg', 0.92);
   });
 
+  // ================================================================ print
+  function openPrintDlg() {
+    if (!S.image) return;
+    const hasGroups = !!S.groups;
+    for (const id of ['prPersons', 'prTable']) {
+      $(id).disabled = !hasGroups;
+      $(id).closest('label').classList.toggle('off', !hasGroups);
+      if (!hasGroups) $(id).checked = false;
+    }
+    if (hasGroups && !$('prPersons').checked && !$('prTable').checked && !$('prImage').checked) $('prPersons').checked = true;
+    $('printNote').textContent = hasGroups
+      ? `人物 ${persons().length}・合計 ${countedFaces().length}人。印刷画面で「PDFに保存」を選ぶとPDFにもできます。`
+      : '人物ごとの一覧は、③で分類したあとに印刷できます。';
+    $('printDlg').hidden = false;
+  }
+  function closePrintDlg() { $('printDlg').hidden = true; }
+  async function buildPrint(opts) {
+    const area = $('printArea');
+    area.textContent = '';
+    const W = S.image.width;
+    const H = S.image.height;
+    const landscape = W >= H;
+    const paper = opts.paper === 'A3' ? 'A3' : 'A4';
+    const [pw, ph] = paper === 'A3' ? [297, 420] : [210, 297];
+    const pageH = landscape ? pw : ph;
+    const m = 8;
+    $('printStyle').textContent =
+      `@page imgpage { size: ${paper} ${landscape ? 'landscape' : 'portrait'}; margin: ${m}mm; }\n` +
+      `@page listpage { size: ${paper} portrait; margin: 10mm; }\n` +
+      `.pp-image .imgwrap { height: ${pageH - 2 * m - 22}mm; }`;
+    const t = tally();
+    if (opts.image) {
+      const sec = el('section', 'pp pp-image');
+      sec.append(el('h1', '', `${S.image.name}　合計 ${t.total}人`),
+        el('p', 'sub', `確実 ${t.ok}・要確認 ${t.check}・顔が見えない人 ${t.noface}（同じ人が何枚にも写っている場合はその回数分）`));
+      const wrap = el('div', 'imgwrap');
+      const img = document.createElement('img');
+      img.src = renderAnnotated().toDataURL('image/jpeg', 0.92);
+      wrap.append(img);
+      sec.append(wrap);
+      area.append(sec);
+    }
+    if (opts.persons && S.groups) {
+      const sec = el('section', 'pp pp-list');
+      sec.append(el('h1', '', `人物ごとの一覧（${S.image.name}）`),
+        el('p', 'sub', `人物 ${persons().length}・合計 ${t.total}人。番号は番号付き画像と共通です。`));
+      const list = sortedPersons();
+      const sp = special();
+      if (sp && sp.faces.length) list.push(sp);
+      const grid = el('div', 'pp-persons');
+      for (const g of list) {
+        const blk = el('div', 'pp-person' + (g.special ? ' special' : ''));
+        const head = el('div', 'hd');
+        head.append(el('span', 'nm', g.name), el('span', 'ct', `${g.faces.length}${g.special ? '件' : '回'}`));
+        const th = el('div', 'pp-thumbs');
+        for (const id of g.faces.slice().sort(byNumber)) {
+          const f = faceById(id);
+          if (!f) continue;
+          const cell = el('div', 'pp-thumb');
+          const img = document.createElement('img');
+          img.src = thumbOf(f, 120);
+          cell.append(img, el('div', '', String(numbers.get(id))));
+          th.append(cell);
+        }
+        blk.append(head, th);
+        grid.append(blk);
+      }
+      sec.append(grid);
+      area.append(sec);
+    }
+    if (opts.table && S.groups) {
+      const sec = el('section', 'pp pp-list');
+      sec.append(el('h1', '', `番号と人物の対応表（${S.image.name}）`));
+      const tbl = el('table');
+      const thead = el('thead');
+      const hr = el('tr');
+      hr.append(el('th', '', '人物'), el('th', '', '回数'), el('th', '', '番号'));
+      thead.append(hr);
+      const tbody = el('tbody');
+      const list = sortedPersons();
+      const sp = special();
+      if (sp && sp.faces.length) list.push(sp);
+      for (const g of list) {
+        const tr = el('tr');
+        tr.append(el('td', '', g.name), el('td', 'num', String(g.faces.length)), el('td', '', numList(g.faces)));
+        tbody.append(tr);
+      }
+      tbl.append(thead, tbody);
+      sec.append(tbl);
+      area.append(sec);
+    }
+    await Promise.all([...area.querySelectorAll('img')].map((i) => (i.decode ? i.decode().catch(() => {}) : null)));
+    return area.children.length;
+  }
+  $('btnPrint').addEventListener('click', openPrintDlg);
+  $('btnPrintCancel').addEventListener('click', closePrintDlg);
+  $('printDlg').addEventListener('click', (e) => { if (e.target === $('printDlg')) closePrintDlg(); });
+  $('btnPrintGo').addEventListener('click', async () => {
+    const opts = {
+      image: $('prImage').checked, persons: $('prPersons').checked, table: $('prTable').checked,
+      paper: document.querySelector('input[name="prPaper"]:checked').value,
+    };
+    if (!opts.image && !opts.persons && !opts.table) { toast('印刷する内容を選んでください', true); return; }
+    $('btnPrintGo').disabled = true;
+    try {
+      const pages = await buildPrint(opts);
+      closePrintDlg();
+      if (pages) setTimeout(() => window.print(), 60);
+    } finally {
+      $('btnPrintGo').disabled = false;
+    }
+  });
+  window.addEventListener('afterprint', () => { $('printArea').textContent = ''; });
+  window.__afcBuildPrint = buildPrint;  // 動作確認用
+
   // ================================================================ save / restore
   const LS = (sha) => 'afc:' + sha;
   function snapshot() {
     return {
-      app: 'album-face-counter', format: 1, savedAt: new Date().toISOString(),
+      app: 'album-face-counter', format: 2, savedAt: new Date().toISOString(),
       image: S.image ? { name: S.image.name, sha1: S.image.sha1, width: S.image.width, height: S.image.height } : null,
-      faces: S.faces, nextManualId: S.nextManualId, groups: S.groups, nextGroupId: S.nextGroupId, classifiedSig: S.classifiedSig,
+      faces: S.faces, nextManualId: S.nextManualId, areas: S.areas, nextAreaId: S.nextAreaId,
+      groups: S.groups, nextGroupId: S.nextGroupId, classifiedSig: S.classifiedSig, settings: S.settings,
     };
   }
   function validSnapshot(p) {
@@ -941,11 +1246,15 @@
       && p.faces.every((f) => Array.isArray(f.box) && f.box.length === 4 && typeof f.id === 'number');
   }
   function applySnapshot(p) {
-    S.faces = p.faces.map((f) => ({ ...f }));
+    S.faces = p.faces.map((f) => ({ override: false, ...f }));
     S.nextManualId = p.nextManualId || 100000;
+    S.areas = Array.isArray(p.areas) ? p.areas.map((a) => ({ ...a })) : [];
+    S.nextAreaId = p.nextAreaId || (S.areas.reduce((m, a) => Math.max(m, a.id), 0) + 1);
     S.groups = p.groups ? p.groups.map((g) => ({ ...g, faces: g.faces.slice() })) : null;
     S.nextGroupId = p.nextGroupId || 1;
     S.classifiedSig = p.classifiedSig || null;
+    S.settings = { detector: defaults.detector, recognizer: defaults.recognizer, ...(p.settings || {}) };
+    if ([...$('pRecognizer').options].some((o) => o.value === S.settings.recognizer)) $('pRecognizer').value = S.settings.recognizer;
     selected.clear();
     renumber();
     updateCounts();
@@ -967,7 +1276,7 @@
     const p = loadLocal(fileSha1);
     if (!p || !file) return;
     try {
-      showProgress('画像を読み込み中', 0.3, null);
+      showProgress(null, '画像を読み込み中');
       await uploadImage();
       applySnapshot(p);
       $('progressBox').hidden = true;
@@ -1007,20 +1316,6 @@
   });
 
   // ================================================================ boot
-  (async () => {
-    enableTabs();
-    try {
-      const st = await api('/api/status');
-      defaults = st.defaults || defaults;
-      const miss = st.models.filter((m) => !m.present);
-      if (miss.length) {
-        const mb = Math.round(miss.reduce((s, m) => s + m.size, 0) / 1e6);
-        $('modelNote').textContent = `初回はモデル（約${mb}MB）を自動でダウンロードするので、数分かかります。保存先：${st.model_dir}`;
-      } else {
-        $('modelNote').textContent = '画像はこのPCの中だけで処理されます（外部には送信しません）。';
-      }
-    } catch (e) {
-      $('modelNote').textContent = 'サーバーに接続できません。album-face-counter を起動し直してください。';
-    }
-  })();
+  enableTabs();
+  refreshStatus();
 })();
