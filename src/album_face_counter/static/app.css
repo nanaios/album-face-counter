@@ -152,11 +152,16 @@ details summary { cursor: pointer; color: var(--muted); }
 .selecting .selbar { display: flex; }
 .selbar button { background: #34343c; color: #fff; border-color: #4a4a54; }
 .selbar .muted { color: #b7b7c2; }
+.selbar button.danger { background: #6b2323; border-color: #9a3b3b; }
+.selbar button.danger:hover { background: #812b2b; }
 
 .toast { position: fixed; left: 50%; top: 64px; transform: translateX(-50%); background: #1c1c21; color: #fff; padding: 8px 14px; border-radius: 10px;
   font-size: 13px; opacity: 0; transition: opacity .2s; z-index: 50; pointer-events: none; max-width: 90vw; }
 .toast.show { opacity: 1; }
 .toast.error { background: #b3261e; }
+.toast.has-action.show { pointer-events: auto; display: flex; gap: 12px; align-items: center; }
+.toast button { background: transparent; color: #8fc1ff; border: 1px solid #4a5a75; padding: 3px 10px; font-size: 13px; border-radius: 8px; }
+.toast button:hover { background: #2a3140; }
 
 /* model selection */
 .opt-block { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }

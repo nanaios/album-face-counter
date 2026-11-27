@@ -24,13 +24,18 @@
     b.addEventListener('click', fn);
     return b;
   }
-  function toast(msg, isError) {
+  // action: {label, fn} を渡すと「元に戻す」などのボタンを付ける
+  function toast(msg, isError, action) {
     const t = $('toast');
     t.textContent = msg;
     t.classList.toggle('error', !!isError);
+    t.classList.toggle('has-action', !!action);
+    if (action) {
+      t.append(btn(action.label, () => { t.classList.remove('show', 'has-action'); action.fn(); }));
+    }
     t.classList.add('show');
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => t.classList.remove('show'), isError ? 4500 : 2200);
+    toast.timer = setTimeout(() => t.classList.remove('show', 'has-action'), action ? 7000 : isError ? 4500 : 2200);
   }
   async function api(path, opts) {
     const r = await fetch(path, opts);
@@ -672,7 +677,10 @@
   document.addEventListener('keydown', (e) => {
     if (!$('printDlg').hidden) { if (e.key === 'Escape') closePrintDlg(); return; }
     if (!$('view-review').classList.contains('active')) {
-      if (e.key === 'Escape' && $('view-persons').classList.contains('active')) { selected.clear(); syncSel(); }
+      if ($('view-persons').classList.contains('active') && !e.target.matches('input, textarea, select')) {
+        if (e.key === 'Escape') { selected.clear(); syncSel(); }
+        else if (e.key === 'Delete' && selected.size) { excludeSelected(); e.preventDefault(); }
+      }
       return;
     }
     if (e.target.matches('input, textarea, select')) return;
@@ -803,9 +811,11 @@
         notice.hidden = false;
         $('personsNoticeText').textContent = 'まだ人物ごとに分けていません。特徴モデルを選んで「自動で分類し直す」を押すと分類します。';
       } else {
-        const dirty = S.classifiedSig !== countedSig();
-        notice.hidden = !dirty;
-        if (dirty) $('personsNoticeText').textContent = '検出結果を変更しました。追加・復活した顔は「未分類」に入っています。「自動で分類し直す」で全体をやり直せます（付けた名前はリセットされます）。';
+        // 分類のあとで追加・復活した顔があるときだけ知らせる（外しただけなら分類し直す必要はない）
+        const known = new Set(String(S.classifiedSig || '').split(',').filter(Boolean).map(Number));
+        const added = countedFaces().filter((f) => f.kind === 'face' && !known.has(f.id)).length;
+        notice.hidden = !added;
+        if (added) $('personsNoticeText').textContent = `分類のあとで追加・復活した顔（${added}件）は「未分類」に入っています。「自動で分類し直す」で全体をやり直すこともできます（付けた名前はリセットされます）。`;
       }
     }
     if (S.groups) {
@@ -907,10 +917,20 @@
     scheduleSave();
     toast(`${moving.length}件を「${target.name}」へ移動しました`);
   }
+  const AUTO_NAME = /^人物(\d+)$/;
+  // 新しい人物には、いま使っている「人物NN」の次の番号を付ける
+  function nextPersonName() {
+    let max = 0;
+    for (const g of S.groups || []) {
+      const m = AUTO_NAME.exec(g.name);
+      if (m && !g.special) max = Math.max(max, Number(m[1]));
+    }
+    return '人物' + pad2(max + 1);
+  }
   $('btnSelNew').addEventListener('click', () => {
     if (!selected.size || !S.groups) return;
     const id = S.nextGroupId++;
-    const g = { id, name: '人物' + pad2(id), faces: [] };
+    const g = { id, name: nextPersonName(), faces: [] };
     const i = S.groups.findIndex((x) => x.special);
     S.groups.splice(i >= 0 ? i : S.groups.length, 0, g);
     moveSelected(id);
@@ -923,6 +943,73 @@
     renderPersons();
     scheduleSave();
   });
+
+  // ---- 人物番号を詰める：一覧の上から順に 人物01, 02, … と付け直す（自分で付けた名前はそのまま・顔の番号は変えない）
+  function renumberPersons() {
+    if (!S.groups) { toast('まだ人物ごとに分けていません', true); return; }
+    syncGroups();
+    const targets = S.groups.filter((g) => !g.special && g.faces.length && AUTO_NAME.test(g.name));
+    const before = new Map(targets.map((g) => [g.id, g.name]));
+    let changedN = 0;
+    targets.forEach((g, i) => {
+      const name = '人物' + pad2(i + 1);
+      if (g.name !== name) { g.name = name; changedN++; }
+    });
+    if (!changedN) { toast(targets.length ? `欠番はありません（人物01〜${pad2(targets.length)}）` : '番号で呼んでいる人物がいません'); return; }
+    renderPersons();
+    scheduleSave();
+    toast(`人物番号を詰めました（人物01〜${pad2(targets.length)}・${changedN}人の名前が変わりました）`, false, {
+      label: '元に戻す',
+      fn: () => {
+        for (const g of S.groups || []) if (before.has(g.id)) g.name = before.get(g.id);
+        renderPersons();
+        scheduleSave();
+        toast('人物番号を元に戻しました');
+      },
+    });
+  }
+  $('btnRenumberPersons').addEventListener('click', renumberPersons);
+
+  // ---- 選んだ顔を数から外す（誤検出）。②の画面と同じ「除外」になり、顔の番号は読み順で付け直される
+  function excludeSelected() {
+    if (!selected.size || !S.groups) return;
+    const undo = [];
+    S.groups.forEach((g, gi) => {
+      for (const id of g.faces) if (selected.has(id)) undo.push({ id, gid: g.id, gname: g.name, gidx: gi, special: !!g.special });
+    });
+    for (const u of undo) {
+      const f = faceById(u.id);
+      Object.assign(u, { status: f.status, kind: f.kind, override: f.override });
+      f.status = 'excluded';
+      f.override = false;
+    }
+    selected.clear();
+    changed();
+    renderPersons();
+    toast(`${undo.length}件を数から外しました（②の画面で戻すこともできます）`, false, { label: '元に戻す', fn: () => restoreExcluded(undo) });
+  }
+  function restoreExcluded(undo) {
+    for (const u of undo) {
+      const f = faceById(u.id);
+      if (!f) continue;
+      f.status = u.status;
+      f.kind = u.kind;
+      f.override = u.override;
+      let g = S.groups.find((x) => x.id === u.gid && !!x.special === u.special);
+      if (!g) {
+        // 全員を外して消えた人物は、同じ名前で元の位置に戻す
+        g = { id: u.gid, name: u.gname, faces: [] };
+        const sp = S.groups.findIndex((x) => x.special);
+        S.groups.splice(Math.min(u.gidx, sp >= 0 ? sp : S.groups.length), 0, g);
+      }
+      for (const x of S.groups) x.faces = x.faces.filter((id) => id !== u.id);
+      g.faces.push(u.id);
+    }
+    changed();
+    renderPersons();
+    toast(`${undo.length}件を元に戻しました`);
+  }
+  $('btnSelExclude').addEventListener('click', excludeSelected);
 
   // ---- album mini view
   const miniSvg = $('miniSvg');

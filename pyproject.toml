@@ -1,6 +1,6 @@
 [project]
 name = "album-face-counter"
-version = "0.2.0"
+version = "0.3.0"
 description = "画像から顔を検出して緑の枠と番号を付け、人物ごとに分類するローカルアプリ（ブラウザで操作）"
 readme = "README.md"
 authors = [

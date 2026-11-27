@@ -144,6 +144,7 @@
       <label class="sel inline">特徴モデル<select id="pRecognizer"></select></label>
       <button type="button" id="btnReclassify">自動で分類し直す</button>
       <button type="button" id="btnSortGroups">回数順に並べ替え</button>
+      <button type="button" id="btnRenumberPersons" title="人物01, 03, 07… の欠番を詰めて、一覧の上から順に人物01, 02, 03… と付け直します。自分で付けた名前と、顔の番号はそのままです。">人物番号を詰める</button>
       <button type="button" id="btnCsvPersons">CSV（人物ごと）</button>
       <button type="button" id="btnCsvFaces">CSV（顔ごと）</button>
       <button type="button" id="btnExportSheet">一覧画像を保存</button>
@@ -170,6 +171,7 @@
     <span id="selCount">0件選択中</span>
     <button type="button" id="btnSelNew">新しい人物にする</button>
     <button type="button" id="btnSelUn">未分類へ</button>
+    <button type="button" id="btnSelExclude" class="danger" title="誤検出として数から外します（Delキー）。②の画面で戻すこともできます。">数から外す（誤検出）</button>
     <button type="button" id="btnSelClear">選択解除</button>
     <span class="muted small">または移動先の「ここへ移動」</span>
   </div>
