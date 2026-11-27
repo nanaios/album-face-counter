@@ -1,0 +1,33 @@
+[project]
+name = "album-face-counter"
+version = "0.1.0"
+description = "画像から顔を検出して緑の枠と番号を付け、人物ごとに分類するローカルアプリ（ブラウザで操作）"
+readme = "README.md"
+authors = [
+    { name = "nanaios" }
+]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["face-detection", "face-clustering", "album", "onnx"]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32.0",
+    "opencv-python-headless>=5.1.0.95",
+    "python-multipart>=0.0.34",
+    "uvicorn>=0.54.0",
+]
+
+[project.scripts]
+album-face-counter = "album_face_counter:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "playwright>=1.65.2",
+    "pytest>=9.2.0",
+]

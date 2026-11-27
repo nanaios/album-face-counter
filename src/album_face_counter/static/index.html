@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>顔カウント＆人物分類</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect x=%224%22 y=%224%22 width=%2224%22 height=%2224%22 rx=%224%22 fill=%22none%22 stroke=%22%2322c55e%22 stroke-width=%223%22/%3E%3Ccircle cx=%2216%22 cy=%2216%22 r=%226%22 fill=%22%2322c55e%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">顔カウント＆人物分類</div>
+  <nav class="tabs" aria-label="手順">
+    <button type="button" class="tab active" data-view="start">① 画像</button>
+    <button type="button" class="tab" data-view="review" disabled>② 検出結果</button>
+    <button type="button" class="tab" data-view="persons" disabled>③ 人物ごと</button>
+  </nav>
+  <div class="top-right">
+    <span id="imageName" class="muted"></span>
+    <button type="button" id="btnSaveProject" class="ghost" hidden>作業を保存</button>
+    <button type="button" id="btnLoadProject" class="ghost" hidden>作業を読み込む</button>
+    <input type="file" id="projectFile" accept=".json,application/json" hidden>
+  </div>
+</header>
+
+<!-- ① 画像 -->
+<section id="view-start" class="view active">
+  <div class="start-wrap">
+    <label id="drop" class="drop" for="fileInput">
+      <input type="file" id="fileInput" accept="image/*" hidden>
+      <div class="drop-inner">
+        <div class="drop-icon" aria-hidden="true">＋</div>
+        <div class="drop-title">画像をドラッグ＆ドロップ</div>
+        <div class="muted">またはクリックして選択（JPEG / PNG / WebP）</div>
+      </div>
+      <img id="startPreview" alt="" hidden>
+    </label>
+
+    <div class="options">
+      <div class="opt-row">
+        <span class="opt-label">精度</span>
+        <label><input type="radio" name="precision" value="high" checked> 高精度（小さい顔も探す）</label>
+        <label><input type="radio" name="precision" value="std"> 標準（速い）</label>
+      </div>
+      <div class="opt-row">
+        <label><input type="checkbox" id="optClassify" checked> 人物ごとの分類まで一括で行う</label>
+      </div>
+      <details class="opt-row">
+        <summary>詳細設定</summary>
+        <label class="slider">検出のしきい値 <input type="range" id="optThreshold" min="0.2" max="0.6" step="0.05" value="0.3"> <b id="optThresholdVal">0.30</b></label>
+        <p class="muted small">下げるほど小さい顔・横顔を拾いますが、誤検出も増えます。スコア0.4未満の枠は最初「除外」になり、あとで戻せます。</p>
+      </details>
+      <div id="restoreBox" class="notice" hidden>
+        <div>この画像の前回の作業が保存されています（<span id="restoreWhen"></span>）。</div>
+        <div class="row-gap"><button type="button" id="btnRestore" class="primary">前回の続きから</button>
+          <button type="button" id="btnRestoreDiscard">保存を消して新しく解析</button></div>
+      </div>
+      <button type="button" id="btnAnalyze" class="primary big" disabled>解析スタート</button>
+      <div id="progressBox" class="progress" hidden>
+        <div class="progress-text"><span id="progressStage">準備中</span><span id="progressTime" class="muted"></span></div>
+        <div class="bar"><div id="progressFill"></div></div>
+      </div>
+      <p id="modelNote" class="muted small"></p>
+    </div>
+  </div>
+</section>
+
+<!-- ② 検出結果 -->
+<section id="view-review" class="view">
+  <div class="toolbar">
+    <div class="counts">
+      <span class="total">合計 <b id="cTotal">0</b> 人</span>
+      <span class="chip ok">確実 <b id="cOk">0</b></span>
+      <span class="chip check">要確認 <b id="cCheck">0</b></span>
+      <span class="chip noface">顔が見えない人 <b id="cNoface">0</b></span>
+      <span class="chip excluded">除外 <b id="cExcluded">0</b></span>
+    </div>
+    <div class="tool-groups">
+      <div class="seg" role="group" aria-label="操作モード">
+        <button type="button" class="mode active" data-mode="select" title="枠をクリックして確実／要確認／除外を切り替え（V）">クリックで確認</button>
+        <button type="button" class="mode" data-mode="add-face" title="ドラッグで見落とした顔を追加（F）">＋顔を追加</button>
+        <button type="button" class="mode" data-mode="add-noface" title="ドラッグで顔が見えない人を追加（N）">＋顔が見えない人</button>
+      </div>
+      <button type="button" id="btnNextCheck" title="要確認の枠を順番に確認（Tab）">要確認を順に見る ▶</button>
+      <div class="seg">
+        <button type="button" id="btnFit" title="全体を表示（0）">全体</button>
+        <button type="button" id="btnZoomOut" title="縮小（−）">−</button>
+        <button type="button" id="btnZoomIn" title="拡大（＋）">＋</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="optNumbers" checked> 番号</label>
+      <label class="toggle"><input type="checkbox" id="optShowExcluded" checked> 除外も表示</label>
+      <button type="button" id="btnExportImage">番号付き画像を保存</button>
+      <button type="button" id="btnToPersons" class="primary">人物ごとへ →</button>
+    </div>
+  </div>
+  <div id="viewer" class="viewer">
+    <div id="viewport" class="viewport mode-select">
+      <div id="stage" class="stage">
+        <img id="mainImg" alt="解析中の画像" draggable="false">
+        <svg id="mainSvg" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </div>
+    <div id="popover" class="popover" hidden>
+      <canvas id="popCanvas" width="168" height="168"></canvas>
+      <div class="pop-info"><b id="popTitle"></b><span id="popScore" class="muted"></span></div>
+      <div class="pop-buttons">
+        <button type="button" data-set="ok" class="b-ok">✓ 確実 <kbd>1</kbd></button>
+        <button type="button" data-set="check" class="b-check">？ 要確認 <kbd>2</kbd></button>
+        <button type="button" data-set="excluded" class="b-ex">✕ 除外 <kbd>3</kbd></button>
+        <button type="button" data-set="noface" class="b-noface">顔が見えない人に <kbd>4</kbd></button>
+        <button type="button" data-set="delete" class="b-del" hidden>枠を削除 <kbd>Del</kbd></button>
+      </div>
+    </div>
+    <div class="hint">枠をクリックで確認・切り替え ／ ホイールで拡大縮小 ／ ドラッグで移動 ／ キー：1 確実・2 要確認・3 除外・Tab 次の要確認</div>
+  </div>
+</section>
+
+<!-- ③ 人物ごと -->
+<section id="view-persons" class="view">
+  <div class="toolbar">
+    <div class="counts">
+      <span class="total">人物 <b id="pPersons">0</b></span>
+      <span class="chip">分類済み <b id="pAssigned">0</b></span>
+      <span class="chip">未分類 <b id="pUnassigned">0</b></span>
+      <span class="chip">合計 <b id="pTotal">0</b></span>
+    </div>
+    <div class="tool-groups">
+      <button type="button" id="btnReclassify">自動で分類し直す</button>
+      <button type="button" id="btnSortGroups">回数順に並べ替え</button>
+      <button type="button" id="btnCsvPersons">CSV（人物ごと）</button>
+      <button type="button" id="btnCsvFaces">CSV（顔ごと）</button>
+      <button type="button" id="btnExportSheet">一覧画像を保存</button>
+    </div>
+  </div>
+  <div id="personsNotice" class="notice slim" hidden></div>
+  <div class="persons-layout">
+    <div id="groups" class="groups"></div>
+    <aside class="side">
+      <div class="panel">
+        <div class="mini-wrap"><img id="miniImg" alt="アルバム全体"><svg id="miniSvg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none"></svg></div>
+        <p class="muted small">顔にカーソルを合わせるとアルバム上の位置が光ります。「場所」でその人の全部の登場箇所を表示。アルバム上の顔をクリックすると一覧のその顔へ移動します。</p>
+      </div>
+      <div class="panel">
+        <div class="muted small">登場回数（多い順・クリックでその人へ）</div>
+        <div id="bars" class="bars"></div>
+      </div>
+    </aside>
+  </div>
+  <div id="selbar" class="selbar">
+    <span id="selCount">0件選択中</span>
+    <button type="button" id="btnSelNew">新しい人物にする</button>
+    <button type="button" id="btnSelUn">未分類へ</button>
+    <button type="button" id="btnSelClear">選択解除</button>
+    <span class="muted small">または移動先の「ここへ移動」</span>
+  </div>
+</section>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
