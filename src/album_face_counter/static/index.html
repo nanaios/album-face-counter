@@ -98,6 +98,7 @@
         <button type="button" id="btnZoomIn" title="拡大（＋）">＋</button>
       </div>
       <label class="toggle"><input type="checkbox" id="optNumbers" checked> 番号</label>
+      <label class="toggle" title="③や枠のクリックで付けた名前を、枠の横と「番号付き画像を保存」の画像に出します"><input type="checkbox" id="optNames" checked> 名前</label>
       <label class="toggle"><input type="checkbox" id="optShowExcluded" checked> 除外も表示</label>
       <button type="button" id="btnExportImage">番号付き画像を保存</button>
       <button type="button" id="btnToPersons" class="primary">人物ごとへ →</button>
@@ -114,6 +115,10 @@
       <canvas id="popCanvas" width="168" height="168"></canvas>
       <div class="pop-info"><b id="popTitle"></b><span id="popScore" class="muted"></span></div>
       <div id="popNote" class="pop-note" hidden></div>
+      <div id="popPerson" class="pop-person" hidden>
+        <label for="popName" id="popPersonInfo" class="muted small"></label>
+        <input id="popName" class="name-input" list="nameList" autocomplete="off" spellcheck="false" maxlength="40">
+      </div>
       <div class="pop-buttons">
         <button type="button" data-set="ok" class="b-ok">✓ 確実 <kbd>1</kbd></button>
         <button type="button" data-set="check" class="b-check">？ 要確認 <kbd>2</kbd></button>
@@ -139,6 +144,7 @@
       <span class="chip">分類済み <b id="pAssigned">0</b></span>
       <span class="chip">未分類 <b id="pUnassigned">0</b></span>
       <span class="chip">合計 <b id="pTotal">0</b></span>
+      <span class="chip named" title="名前を付けた人物の数">名前あり <b id="pNamed">0</b></span>
     </div>
     <div class="tool-groups">
       <label class="sel inline">特徴モデル<select id="pRecognizer"></select></label>
@@ -159,7 +165,8 @@
     <aside class="side">
       <div class="panel">
         <div class="mini-wrap"><img id="miniImg" alt="アルバム全体"><svg id="miniSvg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none"></svg></div>
-        <p class="muted small">顔にカーソルを合わせるとアルバム上の位置が光ります。「場所」でその人の全部の登場箇所を表示。アルバム上の顔をクリックすると一覧のその顔へ移動します。</p>
+        <p class="muted small">顔にカーソルを合わせるとアルバム上の位置が光ります。「場所」でその人の全部の登場箇所を表示。アルバム上の顔をクリックすると一覧のその顔へ移動します。<br>
+          ✎ の欄に名前を入れて Enter で、次の人の欄へ進みます。同じ名前を付けると1人にまとめられます。</p>
       </div>
       <div class="panel">
         <div class="muted small">登場回数（多い順・クリックでその人へ）</div>
@@ -182,6 +189,7 @@
   <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="printTitle">
     <h2 id="printTitle">印刷</h2>
     <label><input type="checkbox" id="prImage" checked> 番号付き画像（1ページ・向きは画像に合わせます）</label>
+    <label class="indent"><input type="checkbox" id="prNames"> 番号付き画像に名前も入れる</label>
     <label><input type="checkbox" id="prPersons" checked> 人物ごとの一覧（顔写真つき）</label>
     <label><input type="checkbox" id="prTable"> 番号と人物の対応表（文字だけ）</label>
     <div class="opt-row"><span class="opt-label">用紙</span>
@@ -198,6 +206,7 @@
 </div>
 <div id="printArea"></div>
 
+<datalist id="nameList"></datalist>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>

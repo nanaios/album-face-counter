@@ -111,6 +111,15 @@
   const countedFaces = () => S.faces.filter(isCounted);
   const faceById = (id) => S.faces.find((f) => f.id === id);
   const countedSig = () => countedFaces().filter((f) => f.kind === 'face').map((f) => f.id).sort((a, b) => a - b).join(',');
+  // 人物名：「人物NN」は自動で付けた番号。それ以外は自分で付けた名前
+  const AUTO_NAME = /^人物(\d+)$/;
+  const isNamed = (g) => !!g && !g.special && !AUTO_NAME.test(g.name);
+  const groupOf = (id) => (S.groups || []).find((g) => g.faces.includes(id)) || null;
+  function namedOwners() {  // 顔ID → 自分で付けた名前
+    const m = new Map();
+    for (const g of S.groups || []) if (isNamed(g)) for (const id of g.faces) m.set(id, g.name);
+    return m;
+  }
   const detLabel = (k) => ((status && status.detectors.find((d) => d.key === k)) || { label: k || '-' }).label;
   const recLabel = (k) => ((status && status.recognizers.find((d) => d.key === k)) || { label: k || '-' }).label;
 
@@ -322,12 +331,45 @@
     renumber();
     updateCounts();
   }
-  function applyClassification(c) {
-    S.groups = c.groups.map((g, i) => ({ id: i + 1, name: '人物' + pad2(i + 1), faces: g.slice() }));
+  // keepNames：分類し直す前に付けていた名前を、新しいグループへ引き継ぐ
+  function applyClassification(c, keepNames) {
+    const prev = keepNames && S.groups ? S.groups : [];
+    S.groups = c.groups.map((g, i) => ({ id: i + 1, name: '', faces: g.slice() }));
+    const carried = carryNames(prev, S.groups);
+    let k = 0;
+    for (const g of S.groups) if (!g.name) g.name = '人物' + pad2(++k);
     S.groups.push({ id: 0, name: '未分類', faces: c.unassigned.slice(), special: true });
     S.nextGroupId = c.groups.length + 1;
     S.classifiedSig = countedSig();
     syncGroups();
+    fillNameList();
+    return carried;
+  }
+  // 名前を付けていた人物ごとに、顔がいちばん多く重なる新しいグループを探して名前を移す。
+  // 新しいグループの半分以上がその人の顔のときだけ（別の人の集まりに名前が付かないように）
+  function carryNames(prev, groups) {
+    const named = prev.filter((g) => isNamed(g) && g.faces.length);
+    const owner = new Map();
+    for (const g of named) for (const id of g.faces) owner.set(id, g);
+    const pairs = [];
+    for (const ng of groups) {
+      const cnt = new Map();
+      for (const id of ng.faces) {
+        const o = owner.get(id);
+        if (o) cnt.set(o, (cnt.get(o) || 0) + 1);
+      }
+      for (const [o, n] of cnt) if (2 * n >= ng.faces.length) pairs.push([n, ng, o]);
+    }
+    pairs.sort((a, b) => b[0] - a[0]);
+    const usedNew = new Set();
+    const usedOld = new Set();
+    for (const [, ng, o] of pairs) {
+      if (usedNew.has(ng) || usedOld.has(o)) continue;
+      ng.name = o.name;
+      usedNew.add(ng);
+      usedOld.add(o);
+    }
+    return { kept: usedOld.size, lost: named.filter((o) => !usedOld.has(o)).map((o) => o.name) };
   }
 
   // ================================================================ numbering / counts
@@ -439,13 +481,20 @@
       gl.append(t);
     }
     const showNums = $('optNumbers').checked;
+    const names = $('optNames').checked ? namedOwners() : null;
     const order = S.faces.slice().sort((a, b) => bw(b) * bh(b) - bw(a) * bh(a));
     for (const f of order) {
       const [x1, y1, x2, y2] = f.box;
       gb.append(svgEl('rect', { x: x1, y: y1, width: x2 - x1, height: y2 - y1, 'data-id': f.id, class: boxClass(f) }));
-      if (showNums && isCounted(f)) {
+      const nm = names && isCounted(f) ? names.get(f.id) : null;
+      if ((showNums || nm) && isCounted(f)) {
         const t = svgEl('text', { x: x1, y: y1, 'data-y': y1, 'data-dy': -3, class: 'lbl ' + (f.kind === 'noface' ? 'noface' : f.status) });
-        t.textContent = numbers.get(f.id);
+        if (showNums) t.textContent = numbers.get(f.id);
+        if (nm) {
+          const s = svgEl('tspan', { class: 'nm' });
+          s.textContent = (showNums ? ' ' : '') + nm;
+          t.append(s);
+        }
         gl.append(t);
       }
     }
@@ -541,6 +590,7 @@
   $('btnZoomIn').addEventListener('click', () => zoomCenter(1.4));
   $('btnZoomOut').addEventListener('click', () => zoomCenter(1 / 1.4));
   $('optNumbers').addEventListener('change', renderBoxes);
+  $('optNames').addEventListener('change', () => { savePrefs({ showNames: $('optNames').checked }); renderBoxes(); });
   $('optShowExcluded').addEventListener('change', renderBoxes);
   $('btnToPersons').addEventListener('click', () => showView('persons'));
   $('btnNextCheck').addEventListener('click', nextCheck);
@@ -609,6 +659,7 @@
     if (areaExcluded(f)) { note.hidden = false; note.textContent = '除外エリアの中にあります。「確実」か「要確認」を選ぶと、この顔だけ数に入れます。'; }
     else if (f.override && inArea(f) && isCounted(f)) { note.hidden = false; note.textContent = '除外エリアの中ですが、この顔は個別に数に入れています。'; }
     else note.hidden = true;
+    fillPopPerson(f);
     pop.querySelectorAll('[data-set]').forEach((b) => b.classList.toggle('current', curState(f) === b.dataset.set));
     pop.querySelector('[data-set="delete"]').hidden = !f.manual;
     svg.querySelectorAll('rect.box').forEach((r) => r.classList.toggle('focus', Number(r.dataset.id) === id));
@@ -670,6 +721,35 @@
   }
   pop.querySelectorAll('[data-set]').forEach((b) => b.addEventListener('click', () => setState(b.dataset.set)));
 
+  // ---- 枠のプレビューから、その人の名前を付ける（③で分類したあと）
+  function fillPopPerson(f) {
+    const g = S.groups && isCounted(f) ? groupOf(f.id) : null;
+    $('popPerson').hidden = !g;
+    if (!g) return;
+    const input = $('popName');
+    input.dataset.fid = f.id;
+    if (g.special) {
+      $('popPersonInfo').textContent = '未分類の顔';
+      input.value = '';
+      input.placeholder = '名前を入れると人物に';
+    } else {
+      $('popPersonInfo').textContent = `この人の名前（${g.faces.length}回）`;
+      input.value = isNamed(g) ? g.name : '';
+      input.placeholder = `${g.name}・名前を入力`;
+    }
+  }
+  $('popName').addEventListener('change', (e) => {
+    const fid = Number(e.target.dataset.fid);
+    const f = faceById(fid);
+    if (!f) return;
+    nameFace(f, e.target.value);
+    if (popFaceId === fid) openPopover(fid);
+  });
+  // Escape は候補の一覧を閉じるのに使うので、入力を取り消さない
+  $('popName').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+  });
+
   function nextCheck() {
     const list = countedFaces().filter((f) => f.kind === 'face' && f.status === 'check').sort((a, b) => numbers.get(a.id) - numbers.get(b.id));
     if (!list.length) { toast('要確認の枠はありません'); return; }
@@ -707,7 +787,9 @@
   });
 
   // ---- annotated image (export / print)
-  function renderAnnotated() {
+  // opts.names：自分で付けた名前も番号の横に入れる
+  function renderAnnotated(opts) {
+    const names = opts && opts.names ? namedOwners() : null;
     const W = S.image.width;
     const H = S.image.height;
     const k = Math.max(W, H) <= 2600 ? 1.5 : 1;
@@ -736,7 +818,10 @@
       const sz = Math.round(clamp((x2 - x1) * 0.45, 13, 26));
       ctx.font = `bold ${sz}px ${FONT}`;
       const text = String(numbers.get(f.id));
-      const tw = ctx.measureText(text).width;
+      const nm = names ? names.get(f.id) : null;
+      const nmText = nm ? ' ' + nm : '';
+      const numW = ctx.measureText(text).width;
+      const tw = numW + (nm ? ctx.measureText(nmText).width : 0);
       let ly = y1 - sz - 6;
       if (ly < 0) ly = y1 + 2;
       const lx = clamp(x1, 0, c.width - tw - 6);
@@ -744,6 +829,10 @@
       ctx.fillRect(lx, ly, tw + 6, sz + 6);
       ctx.fillStyle = color(f);
       ctx.fillText(text, lx + 3, ly + 3);
+      if (nm) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(nmText, lx + 3 + numW, ly + 3);
+      }
     }
     const t = tally();
     const y = Math.round(H * k) + 14;
@@ -765,7 +854,7 @@
   $('btnExportImage').addEventListener('click', () => {
     if (!S.image) return;
     const n = countedFaces().length;
-    renderAnnotated().toBlob((b) => { download(`${baseName()}_count_${n}.jpg`, b); toast('画像を保存しました'); }, 'image/jpeg', 0.92);
+    renderAnnotated({ names: $('optNames').checked }).toBlob((b) => { download(`${baseName()}_count_${n}.jpg`, b); toast('画像を保存しました'); }, 'image/jpeg', 0.92);
   });
 
   // ================================================================ persons view
@@ -822,13 +911,14 @@
         const known = new Set(String(S.classifiedSig || '').split(',').filter(Boolean).map(Number));
         const added = countedFaces().filter((f) => f.kind === 'face' && !known.has(f.id)).length;
         notice.hidden = !added;
-        if (added) $('personsNoticeText').textContent = `分類のあとで追加・復活した顔（${added}件）は「未分類」に入っています。「自動で分類し直す」で全体をやり直すこともできます（付けた名前はリセットされます）。`;
+        if (added) $('personsNoticeText').textContent = `分類のあとで追加・復活した顔（${added}件）は「未分類」に入っています。「自動で分類し直す」で全体をやり直すこともできます（付けた名前はできるだけ引き継ぎます）。`;
       }
     }
     if (S.groups) {
       syncGroups();
       for (const g of S.groups) wrap.append(cardEl(g));
     }
+    fillNameList();
     renderStats();
     renderBars();
     syncSel();
@@ -838,14 +928,31 @@
     const card = el('div', 'card' + (g.special ? ' special' : ''));
     card.dataset.gid = g.id;
     const head = el('div', 'head');
+    const field = el('label', 'name-field' + (g.special ? ' off' : ''));
     const name = document.createElement('input');
-    name.value = g.name;
-    name.disabled = !!g.special;
+    name.className = 'name-input';
     name.setAttribute('aria-label', '人物名');
-    name.addEventListener('change', () => { g.name = name.value.trim() || g.name; name.value = g.name; renderBars(); scheduleSave(); });
+    if (g.special) {
+      name.value = g.name;
+      name.disabled = true;
+      field.append(name);
+    } else {
+      name.autocomplete = 'off';
+      name.spellcheck = false;
+      name.maxLength = 40;
+      name.title = '名前を入力して Enter（次の人へ進みます）。空にすると番号に戻ります';
+      syncNameInput(name, g);
+      name.addEventListener('focus', () => highlight(g.faces.slice(), true));
+      name.addEventListener('change', () => { renameGroup(g, name.value); syncNameInput(name, g); });
+      name.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); focusNextName(name, e.shiftKey); }
+        else if (e.key === 'Escape') { syncNameInput(name, g); name.blur(); }
+      });
+      field.append(el('span', 'pen', '✎'), name);
+    }
     const cnt = el('span', 'cnt', String(g.faces.length));
     cnt.append(el('small', '', g.special ? ' 件' : ' 回'));
-    head.append(name, cnt, el('span', 'sp'),
+    head.append(field, cnt, el('span', 'sp'),
       btn('ここへ移動', () => moveSelected(g.id), 'moveHere'),
       btn('場所', () => highlight(g.faces.slice(), true)),
       btn('全選択', () => { g.faces.forEach((id) => selected.add(id)); syncSel(); }));
@@ -887,6 +994,7 @@
     $('pAssigned').textContent = ps.reduce((s, g) => s + g.faces.length, 0);
     $('pUnassigned').textContent = special() ? special().faces.length : total;
     $('pTotal').textContent = total;
+    $('pNamed').textContent = ps.filter(isNamed).length;
   }
   function renderBars() {
     const box = $('bars');
@@ -899,7 +1007,7 @@
       const fill = el('div', 'fill');
       fill.style.width = (100 * g.faces.length / max) + '%';
       track.append(fill);
-      row.append(el('span', 'nm', g.name), track, el('span', 'n', g.faces.length + '回'));
+      row.append(el('span', 'nm' + (isNamed(g) ? '' : ' auto'), g.name), track, el('span', 'n', g.faces.length + '回'));
       row.addEventListener('click', () => { focusCard(g.id); highlight(g.faces.slice(), true); });
       box.append(row);
     }
@@ -924,7 +1032,6 @@
     scheduleSave();
     toast(`${moving.length}件を「${target.name}」へ移動しました`);
   }
-  const AUTO_NAME = /^人物(\d+)$/;
   // 新しい人物には、いま使っている「人物NN」の次の番号を付ける
   function nextPersonName() {
     let max = 0;
@@ -933,6 +1040,113 @@
       if (m && !g.special) max = Math.max(max, Number(m[1]));
     }
     return '人物' + pad2(max + 1);
+  }
+
+  // ---- 人物の名前
+  // 名前がまだない人物は欄を空にして、番号（人物NN）を薄く出す
+  function syncNameInput(input, g) {
+    input.value = isNamed(g) ? g.name : '';
+    input.placeholder = isNamed(g) ? '' : `${g.name}・名前を入力`;
+    input.closest('.name-field')?.classList.toggle('named', isNamed(g));
+  }
+  function focusNextName(cur, back) {
+    const all = [...document.querySelectorAll('#groups .name-input:not(:disabled)')];
+    const next = all[all.indexOf(cur) + (back ? -1 : 1)];
+    if (!next) { cur.blur(); return; }
+    next.focus();
+    next.select();
+    next.closest('.card').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  function fillNameList() {
+    const dl = $('nameList');
+    dl.textContent = '';
+    const names = [...new Set(persons().filter(isNamed).map((g) => g.name))].sort((a, b) => a.localeCompare(b, 'ja'));
+    for (const n of names) {
+      const o = document.createElement('option');
+      o.value = n;
+      dl.append(o);
+    }
+  }
+  // 名前だけが変わったとき（一覧のカードは作り直さない＝入力中の欄を消さない）
+  function namesChanged() {
+    fillNameList();
+    renderBars();
+    renderStats();
+    renderBoxes();
+    if (popFaceId != null && document.activeElement !== $('popName')) { const f = faceById(popFaceId); if (f) fillPopPerson(f); }
+    scheduleSave();
+  }
+  // 人物の顔の入れ替えがあったとき
+  function groupsChanged() {
+    S.groups = S.groups.filter((g) => g.special || g.faces.length);
+    if ($('view-persons').classList.contains('active')) renderPersons();
+    namesChanged();
+  }
+  function renameGroup(g, raw) {
+    if (!g || g.special || !S.groups.includes(g)) return;
+    const v = String(raw).trim().slice(0, 40);
+    const others = S.groups.filter((x) => x !== g && !x.special && x.faces.length);
+    if (!v) {
+      // 空にしたら番号に戻す（前の番号が空いていればその番号）
+      if (!isNamed(g)) return;
+      const old = g.name;
+      g.name = g.auto && !others.some((x) => x.name === g.auto) ? g.auto : nextPersonName();
+      delete g.auto;
+      namesChanged();
+      toast(`「${old}」の名前を外しました（${g.name} に戻りました）`);
+      return;
+    }
+    if (v === g.name) return;
+    if (!isNamed(g)) g.auto = g.name;
+    g.name = v;
+    if (!isNamed(g)) delete g.auto;
+    namesChanged();
+    const dup = others.find((x) => x.name === v);
+    if (dup) {
+      toast(`「${v}」はほかの人物（${dup.faces.length}回）にも付いています。同じ人なら1人にまとめられます`, false,
+        { label: '1人にまとめる', fn: () => mergeGroups(g, dup) });
+    }
+  }
+  // 未分類の顔に名前を入れたら、その名前の人物に入れる（いなければ新しい人物にする）
+  function nameFace(f, raw) {
+    const g = groupOf(f.id);
+    if (!g) return;
+    if (!g.special) { renameGroup(g, raw); return; }
+    const v = String(raw).trim().slice(0, 40);
+    if (!v) return;
+    g.faces = g.faces.filter((id) => id !== f.id);
+    const target = S.groups.find((x) => !x.special && x.faces.length && x.name === v);
+    if (target) {
+      target.faces.push(f.id);
+      toast(`${numbers.get(f.id)}番を「${v}」に入れました（${target.faces.length}回）`);
+    } else {
+      const i = S.groups.findIndex((x) => x.special);
+      S.groups.splice(i >= 0 ? i : S.groups.length, 0, { id: S.nextGroupId++, name: v, faces: [f.id] });
+      toast(`${numbers.get(f.id)}番を新しい人物「${v}」にしました`);
+    }
+    groupsChanged();
+  }
+  function mergeGroups(src, dst) {
+    if (!S.groups.includes(src) || !S.groups.includes(dst)) return;
+    const idx = S.groups.indexOf(src);
+    const moved = src.faces.slice();
+    dst.faces.push(...moved);
+    S.groups.splice(idx, 1);
+    groupsChanged();
+    toast(`「${dst.name}」を1人にまとめました（${dst.faces.length}回）`, false, {
+      label: '元に戻す',
+      fn: () => {
+        if (S.groups.includes(src)) return;
+        const ms = new Set(moved);
+        for (const x of S.groups) x.faces = x.faces.filter((id) => !ms.has(id));
+        src.faces = moved.slice();
+        const sp = S.groups.findIndex((x) => x.special);
+        S.groups.splice(Math.min(idx, sp >= 0 ? sp : S.groups.length), 0, src);
+        syncGroups();
+        groupsChanged();
+        toast('まとめる前に戻しました');
+      },
+    });
   }
   $('btnSelNew').addEventListener('click', () => {
     if (!selected.size || !S.groups) return;
@@ -982,7 +1196,7 @@
     if (!selected.size || !S.groups) return;
     const undo = [];
     S.groups.forEach((g, gi) => {
-      for (const id of g.faces) if (selected.has(id)) undo.push({ id, gid: g.id, gname: g.name, gidx: gi, special: !!g.special });
+      for (const id of g.faces) if (selected.has(id)) undo.push({ id, gid: g.id, gname: g.name, gauto: g.auto, gidx: gi, special: !!g.special });
     });
     for (const u of undo) {
       const f = faceById(u.id);
@@ -1006,6 +1220,7 @@
       if (!g) {
         // 全員を外して消えた人物は、同じ名前で元の位置に戻す
         g = { id: u.gid, name: u.gname, faces: [] };
+        if (u.gauto) g.auto = u.gauto;
         const sp = S.groups.findIndex((x) => x.special);
         S.groups.splice(Math.min(u.gidx, sp >= 0 ? sp : S.groups.length), 0, g);
       }
@@ -1070,7 +1285,7 @@
   reBtn.addEventListener('click', async () => {
     if (S.groups && !reBtn.classList.contains('warn')) {
       reBtn.classList.add('warn');
-      reBtn.textContent = 'もう一度押すと分類し直します（名前はリセット）';
+      reBtn.textContent = 'もう一度押すと分類し直します（手直しした分け方は消えます）';
       setTimeout(() => { reBtn.classList.remove('warn'); reBtn.textContent = '自動で分類し直す'; }, 3500);
       return;
     }
@@ -1088,11 +1303,14 @@
         $('personsNoticeText').textContent = `${Math.round(j.progress * 100)}%　${run ? run.label : j.stage}（経過 ${fmtSec(j.elapsed || 0)}）`;
         renderSteps($('personsSteps'), j.steps);
       });
-      applyClassification(res);
+      const carried = applyClassification(res, true);
       S.settings.recognizer = recognizer;
       selected.clear();
       renderPersons(true);
-      $('personsNoticeText').textContent = `分類しました（${fmtSec(res.seconds)}・${recLabel(recognizer)}）`;
+      renderBoxes();
+      const kept = carried.kept ? `・付けた名前 ${carried.kept}人分を引き継ぎました` : '';
+      const lost = carried.lost.length ? `。引き継げなかった名前：${carried.lost.join('、')}（その人の顔がほかの人と混ざったため。付け直してください）` : '';
+      $('personsNoticeText').textContent = `分類しました（${fmtSec(res.seconds)}・${recLabel(recognizer)}）${kept}${lost}`;
       saveLocalNow();
       refreshStatus();
       toast(`人物ごとに分けました（${fmtSec(res.seconds)}）`);
@@ -1154,8 +1372,9 @@
     const SW = 1560;
     const BH = 20 + T + 18;
     const blocks = [];
-    for (const g of persons()) if (g.faces.length >= 2) blocks.push([`${g.name}  ${g.faces.length}回`, g.faces.slice().sort(byNumber), '#ffd23c']);
-    const singles = persons().filter((g) => g.faces.length === 1).map((g) => g.faces[0]).sort(byNumber);
+    // 名前を付けた人は1回だけでも名前つきで出す
+    for (const g of persons()) if (g.faces.length >= 2 || isNamed(g)) blocks.push([`${g.name}  ${g.faces.length}回`, g.faces.slice().sort(byNumber), '#ffd23c']);
+    const singles = persons().filter((g) => g.faces.length === 1 && !isNamed(g)).map((g) => g.faces[0]).sort(byNumber);
     if (singles.length) blocks.push([`1回だけの人物（${singles.length}人）`, singles, '#96d2ff']);
     const sp = special();
     if (sp && sp.faces.length) blocks.push([`未分類（${sp.faces.length}件）`, sp.faces.slice().sort(byNumber), '#c8c8c8']);
@@ -1220,6 +1439,8 @@
       if (!hasGroups) $(id).checked = false;
     }
     if (hasGroups && !$('prPersons').checked && !$('prTable').checked && !$('prImage').checked) $('prPersons').checked = true;
+    $('prNames').checked = persons().some(isNamed) && $('optNames').checked;
+    syncPrNames();
     const pdfHint = desktop ? '「PDFに保存」でPDFファイルにもできます。' : '印刷画面で「PDFに保存」を選ぶとPDFにもできます。';
     $('printNote').textContent = hasGroups
       ? `人物 ${persons().length}・合計 ${countedFaces().length}人。${pdfHint}`
@@ -1228,6 +1449,13 @@
     $('printDlg').hidden = false;
   }
   function closePrintDlg() { $('printDlg').hidden = true; }
+  // 「名前も入れる」は、名前を付けた人がいて番号付き画像を印刷するときだけ選べる
+  function syncPrNames() {
+    const on = $('prImage').checked && persons().some(isNamed);
+    $('prNames').disabled = !on;
+    $('prNames').closest('label').classList.toggle('off', !on);
+  }
+  $('prImage').addEventListener('change', syncPrNames);
   async function buildPrint(opts) {
     const area = $('printArea');
     area.textContent = '';
@@ -1249,7 +1477,7 @@
         el('p', 'sub', `確実 ${t.ok}・要確認 ${t.check}・顔が見えない人 ${t.noface}（同じ人が何枚にも写っている場合はその回数分）`));
       const wrap = el('div', 'imgwrap');
       const img = document.createElement('img');
-      img.src = renderAnnotated().toDataURL('image/jpeg', 0.92);
+      img.src = renderAnnotated({ names: opts.names }).toDataURL('image/jpeg', 0.92);
       wrap.append(img);
       sec.append(wrap);
       area.append(sec);
@@ -1312,6 +1540,7 @@
   function printOptions() {
     const opts = {
       image: $('prImage').checked, persons: $('prPersons').checked, table: $('prTable').checked,
+      names: $('prNames').checked && !$('prNames').disabled,
       paper: document.querySelector('input[name="prPaper"]:checked').value,
     };
     if (!opts.image && !opts.persons && !opts.table) { toast('印刷する内容を選んでください', true); return null; }
@@ -1376,6 +1605,7 @@
     renumber();
     updateCounts();
     syncGroups();
+    fillNameList();
   }
   let saveTimer = null;
   function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveLocalNow, 600); }
@@ -1433,6 +1663,7 @@
   });
 
   // ================================================================ boot
+  if (loadPrefs().showNames === false) $('optNames').checked = false;
   enableTabs();
   refreshStatus();
 })();

@@ -1,6 +1,6 @@
 """album-face-counter: 画像から顔を検出して番号を付け、人物ごとに分類するローカルアプリ。"""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 
 def main() -> None:
