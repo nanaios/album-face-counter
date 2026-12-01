@@ -113,6 +113,8 @@
   const countedSig = () => countedFaces().filter((f) => f.kind === 'face').map((f) => f.id).sort((a, b) => a - b).join(',');
   // 人物名：「人物NN」は自動で付けた番号。それ以外は自分で付けた名前
   const AUTO_NAME = /^人物(\d+)$/;
+  // 名前の比べ方：全角と半角、大文字と小文字、空白の有無の違いは同じ名前とみなす
+  const nameKey = (s) => String(s).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
   const isNamed = (g) => !!g && !g.special && !AUTO_NAME.test(g.name);
   const groupOf = (id) => (S.groups || []).find((g) => g.faces.includes(id)) || null;
   function namedOwners() {  // 顔ID → 自分で付けた名前
@@ -995,6 +997,10 @@
     $('pUnassigned').textContent = special() ? special().faces.length : total;
     $('pTotal').textContent = total;
     $('pNamed').textContent = ps.filter(isNamed).length;
+    // 同じ名前の人物がいるときだけ押せる（何組あるかも出す）
+    const dups = sameNameSets().length;
+    $('btnMergeSameNames').disabled = !dups;
+    $('btnMergeSameNames').textContent = dups ? `同じ名前をまとめる（${dups}組）` : '同じ名前をまとめる';
   }
   function renderBars() {
     const box = $('bars');
@@ -1101,7 +1107,7 @@
     g.name = v;
     if (!isNamed(g)) delete g.auto;
     namesChanged();
-    const dup = others.find((x) => x.name === v);
+    const dup = others.find((x) => nameKey(x.name) === nameKey(v));
     if (dup) {
       toast(`「${v}」はほかの人物（${dup.faces.length}回）にも付いています。同じ人なら1人にまとめられます`, false,
         { label: '1人にまとめる', fn: () => mergeGroups(g, dup) });
@@ -1115,7 +1121,7 @@
     const v = String(raw).trim().slice(0, 40);
     if (!v) return;
     g.faces = g.faces.filter((id) => id !== f.id);
-    const target = S.groups.find((x) => !x.special && x.faces.length && x.name === v);
+    const target = S.groups.find((x) => !x.special && x.faces.length && nameKey(x.name) === nameKey(v));
     if (target) {
       target.faces.push(f.id);
       toast(`${numbers.get(f.id)}番を「${v}」に入れました（${target.faces.length}回）`);
@@ -1128,26 +1134,54 @@
   }
   function mergeGroups(src, dst) {
     if (!S.groups.includes(src) || !S.groups.includes(dst)) return;
-    const idx = S.groups.indexOf(src);
-    const moved = src.faces.slice();
-    dst.faces.push(...moved);
-    S.groups.splice(idx, 1);
-    groupsChanged();
-    toast(`「${dst.name}」を1人にまとめました（${dst.faces.length}回）`, false, {
-      label: '元に戻す',
-      fn: () => {
-        if (S.groups.includes(src)) return;
-        const ms = new Set(moved);
-        for (const x of S.groups) x.faces = x.faces.filter((id) => !ms.has(id));
-        src.faces = moved.slice();
-        const sp = S.groups.findIndex((x) => x.special);
-        S.groups.splice(Math.min(idx, sp >= 0 ? sp : S.groups.length), 0, src);
-        syncGroups();
-        groupsChanged();
-        toast('まとめる前に戻しました');
-      },
-    });
+    const undo = mergeInto([[src, dst]]);
+    toast(`「${dst.name}」を1人にまとめました（${dst.faces.length}回）`, false, { label: '元に戻す', fn: undo });
   }
+  // pairs：[[まとめる人物, まとめ先], …]。まとめた人物は一覧から消える。戻すための関数を返す
+  function mergeInto(pairs) {
+    const removed = pairs.map(([src, dst]) => ({ src, dst, idx: S.groups.indexOf(src), faces: src.faces.slice() }));
+    for (const r of removed) r.dst.faces.push(...r.faces);
+    const gone = new Set(removed.map((r) => r.src));
+    S.groups = S.groups.filter((g) => !gone.has(g));
+    groupsChanged();
+    return () => {
+      if (removed.some((r) => S.groups.includes(r.src))) return;
+      const moved = new Set(removed.flatMap((r) => r.faces));
+      for (const x of S.groups) x.faces = x.faces.filter((id) => !moved.has(id));
+      // 元の並び順の前から順に差し戻す
+      for (const r of removed.slice().sort((a, b) => a.idx - b.idx)) {
+        r.src.faces = r.faces.slice();
+        const sp = S.groups.findIndex((x) => x.special);
+        S.groups.splice(Math.min(r.idx, sp >= 0 ? sp : S.groups.length), 0, r.src);
+      }
+      syncGroups();
+      groupsChanged();
+      toast('まとめる前に戻しました');
+    };
+  }
+  // 同じ名前の人物をまとめて1人ずつにする（一覧でいちばん上の人物にまとめる）
+  function sameNameSets() {
+    const m = new Map();
+    for (const g of S.groups || []) {
+      if (!isNamed(g) || !g.faces.length) continue;
+      const k = nameKey(g.name);
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(g);
+    }
+    return [...m.values()].filter((list) => list.length > 1);
+  }
+  function mergeSameNames() {
+    if (!S.groups) { toast('まだ人物ごとに分けていません', true); return; }
+    syncGroups();
+    const sets = sameNameSets();
+    if (!sets.length) { toast('同じ名前の人物はいません'); return; }
+    const pairs = sets.flatMap(([dst, ...srcs]) => srcs.map((src) => [src, dst]));
+    const names = sets.map((list) => `${list[0].name}（${list.length}→1）`);
+    const shown = names.length > 4 ? `${names.slice(0, 4).join('、')} ほか${names.length - 4}人` : names.join('、');
+    const undo = mergeInto(pairs);
+    toast(`同じ名前の人物をまとめました：${shown}`, false, { label: '元に戻す', fn: undo });
+  }
+  $('btnMergeSameNames').addEventListener('click', mergeSameNames);
   $('btnSelNew').addEventListener('click', () => {
     if (!selected.size || !S.groups) return;
     const id = S.nextGroupId++;
