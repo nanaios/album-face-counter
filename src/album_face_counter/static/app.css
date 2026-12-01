@@ -168,6 +168,28 @@ details summary { cursor: pointer; color: var(--muted); }
 .selbar button.danger { background: #6b2323; border-color: #9a3b3b; }
 .selbar button.danger:hover { background: #812b2b; }
 
+/* 移動先を名前で選ぶ（③の下のバー） */
+.move-combo { position: relative; display: inline-flex; align-items: center; background: #fff; border: 1px solid #4a4a54; border-radius: 8px; }
+.move-combo:focus-within { box-shadow: 0 0 0 3px rgba(47, 111, 222, .55); }
+.move-combo input { font: inherit; font-size: 14px; color: var(--ink); background: transparent; border: 0; outline: none; padding: 5px 0 5px 10px; width: 12em; }
+.move-combo input::placeholder { color: #7b7b87; }
+.selbar .move-combo .move-toggle { background: transparent; color: var(--muted); border: 0; padding: 4px 9px; font-size: 13px; }
+.selbar .move-combo .move-toggle:hover { color: var(--ink); }
+.move-list { position: absolute; left: 0; bottom: calc(100% + 6px); min-width: 100%; width: max-content; max-width: min(380px, 92vw);
+  max-height: min(50vh, 420px); overflow: auto; margin: 0; padding: 4px; list-style: none; background: #fff; color: var(--ink);
+  border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, .35); z-index: 40; }
+.move-list li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; font-size: 14px; min-width: 15em; }
+.move-list li.opt { cursor: pointer; }
+.move-list li.active { background: #e6eeff; }
+.move-list img { width: 32px; height: 32px; border-radius: 6px; object-fit: cover; background: #ddd; flex: none; }
+.move-list .nm { flex: 1; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.move-list .nm.auto { color: var(--muted); font-weight: 400; }
+.move-list .ct { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.move-list .plus { width: 32px; text-align: center; font-weight: 700; color: var(--accent); flex: none; }
+.move-list li.create .nm { color: var(--accent); }
+.move-list li.special { border-top: 1px solid var(--line); margin-top: 2px; }
+.move-list li.empty { color: var(--muted); }
+
 .toast { position: fixed; left: 50%; top: 64px; transform: translateX(-50%); background: #1c1c21; color: #fff; padding: 8px 14px; border-radius: 10px;
   font-size: 13px; opacity: 0; transition: opacity .2s; z-index: 50; pointer-events: none; max-width: 90vw; }
 .toast.show { opacity: 1; }

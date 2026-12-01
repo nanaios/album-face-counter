@@ -177,6 +177,13 @@
   </div>
   <div id="selbar" class="selbar">
     <span id="selCount">0件選択中</span>
+    <div class="move-combo">
+      <input id="moveTo" type="text" role="combobox" aria-label="移動先の人物" aria-expanded="false" aria-controls="moveList"
+        aria-autocomplete="list" autocomplete="off" spellcheck="false" maxlength="40" placeholder="移動先の名前を選ぶ"
+        title="一覧から選ぶとその人へ移動します。名前を入力すると絞り込めます。一覧にない名前なら新しい人物になります。">
+      <button type="button" id="moveToggle" class="move-toggle" tabindex="-1" aria-label="移動先の一覧を開く">▾</button>
+      <ul id="moveList" class="move-list" role="listbox" aria-label="移動先の人物" hidden></ul>
+    </div>
     <button type="button" id="btnSelNew">新しい人物にする</button>
     <button type="button" id="btnSelUn">未分類へ</button>
     <button type="button" id="btnSelExclude" class="danger" title="誤検出として数から外します（Delキー）。②の画面で戻すこともできます。">数から外す（誤検出）</button>

@@ -115,6 +115,8 @@
   const AUTO_NAME = /^人物(\d+)$/;
   // 名前の比べ方：全角と半角、大文字と小文字、空白の有無の違いは同じ名前とみなす
   const nameKey = (s) => String(s).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+  // 日本語入力の変換中の Enter / Esc は、変換の確定・取り消しなので、こちらでは扱わない
+  const imeBusy = (e) => e.isComposing || e.keyCode === 229;
   const isNamed = (g) => !!g && !g.special && !AUTO_NAME.test(g.name);
   const groupOf = (id) => (S.groups || []).find((g) => g.faces.includes(id)) || null;
   function namedOwners() {  // 顔ID → 自分で付けた名前
@@ -749,6 +751,7 @@
   });
   // Escape は候補の一覧を閉じるのに使うので、入力を取り消さない
   $('popName').addEventListener('keydown', (e) => {
+    if (imeBusy(e)) return;
     if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
   });
 
@@ -947,6 +950,7 @@
       name.addEventListener('focus', () => highlight(g.faces.slice(), true));
       name.addEventListener('change', () => { renameGroup(g, name.value); syncNameInput(name, g); });
       name.addEventListener('keydown', (e) => {
+        if (imeBusy(e)) return;
         if (e.key === 'Enter') { e.preventDefault(); focusNextName(name, e.shiftKey); }
         else if (e.key === 'Escape') { syncNameInput(name, g); name.blur(); }
       });
@@ -988,6 +992,7 @@
     document.querySelectorAll('#groups .face').forEach((d) => d.classList.toggle('sel', selected.has(Number(d.dataset.id))));
     $('view-persons').classList.toggle('selecting', selected.size > 0);
     $('selCount').textContent = selected.size + '件選択中';
+    if (!selected.size) { closeMoveList(); moveTo.value = ''; }
   }
   function renderStats() {
     const ps = persons();
@@ -1182,13 +1187,116 @@
     toast(`同じ名前の人物をまとめました：${shown}`, false, { label: '元に戻す', fn: undo });
   }
   $('btnMergeSameNames').addEventListener('click', mergeSameNames);
-  $('btnSelNew').addEventListener('click', () => {
+  // 選んだ顔で新しい人物を作る（name がなければ次の人物番号）
+  function newPersonWithSelected(name) {
     if (!selected.size || !S.groups) return;
     const id = S.nextGroupId++;
-    const g = { id, name: nextPersonName(), faces: [] };
+    const g = { id, name: name || nextPersonName(), faces: [] };
     const i = S.groups.findIndex((x) => x.special);
     S.groups.splice(i >= 0 ? i : S.groups.length, 0, g);
     moveSelected(id);
+  }
+  $('btnSelNew').addEventListener('click', () => newPersonWithSelected());
+
+  // ---- 移動先を名前で選ぶ（入力すると絞り込み。一覧にない名前なら新しい人物にする）
+  const moveTo = $('moveTo');
+  const moveList = $('moveList');
+  let moveItems = [];
+  let moveActive = -1;
+  function moveTargets(q) {
+    const k = nameKey(q);
+    const list = (S.groups || []).filter((g) => (g.special || g.faces.length) && (!k || nameKey(g.name).includes(k)));
+    list.sort((a, b) => (a.special ? 1 : 0) - (b.special ? 1 : 0));  // 未分類はいちばん下（ほかは一覧と同じ順）
+    const items = list.map((g) => ({ g }));
+    const v = q.trim().slice(0, 40);
+    if (v && !list.some((g) => nameKey(g.name) === k)) items.push({ create: v });
+    return items;
+  }
+  function openMoveList() {
+    if (!S.groups || !selected.size) return;
+    moveItems = moveTargets(moveTo.value);
+    // 入力があるときは先頭（いちばん近い候補）を選んだ状態にして、Enter ですぐ移動できるようにする
+    moveActive = moveTo.value.trim() && moveItems.length ? 0 : -1;
+    renderMoveList();
+    moveList.hidden = false;
+    moveTo.setAttribute('aria-expanded', 'true');
+  }
+  function closeMoveList() {
+    moveList.hidden = true;
+    moveTo.setAttribute('aria-expanded', 'false');
+    moveTo.removeAttribute('aria-activedescendant');
+    moveActive = -1;
+  }
+  function renderMoveList() {
+    moveList.textContent = '';
+    if (!moveItems.length) {
+      moveList.append(el('li', 'empty', '該当する人物がいません'));
+      return;
+    }
+    moveItems.forEach((it, i) => {
+      const li = el('li', 'opt' + (it.create ? ' create' : '') + (it.g && it.g.special ? ' special' : ''));
+      li.id = 'moveOpt' + i;
+      li.setAttribute('role', 'option');
+      if (it.create) {
+        li.append(el('span', 'plus', '＋'), el('span', 'nm', `新しい人物「${it.create}」にする`));
+      } else {
+        const g = it.g;
+        const first = g.faces.slice().sort(byNumber).map(faceById).find(Boolean);
+        const img = document.createElement('img');
+        img.alt = '';
+        if (first) img.src = thumbOf(first);
+        li.append(img, el('span', 'nm' + (isNamed(g) || g.special ? '' : ' auto'), g.name),
+          el('span', 'ct', `${g.faces.length}${g.special ? '件' : '回'}`));
+      }
+      li.setAttribute('aria-label', it.create ? `新しい人物「${it.create}」にする` : `${it.g.name}（${it.g.faces.length}${it.g.special ? '件' : '回'}）`);
+      // mousedown で選ぶ（入力欄からフォーカスが外れて一覧が閉じる前に）
+      li.addEventListener('mousedown', (e) => { e.preventDefault(); chooseMove(it); });
+      li.addEventListener('mousemove', () => { if (moveActive !== i) { moveActive = i; syncMoveActive(false); } });
+      moveList.append(li);
+    });
+    syncMoveActive(false);
+  }
+  function syncMoveActive(scroll) {
+    moveList.querySelectorAll('li.opt').forEach((li, i) => {
+      li.classList.toggle('active', i === moveActive);
+      li.setAttribute('aria-selected', String(i === moveActive));
+    });
+    const a = moveList.querySelector('li.active');
+    if (a) moveTo.setAttribute('aria-activedescendant', a.id); else moveTo.removeAttribute('aria-activedescendant');
+    if (a && scroll) a.scrollIntoView({ block: 'nearest' });
+  }
+  function chooseMove(it) {
+    closeMoveList();
+    moveTo.value = '';
+    moveTo.blur();
+    if (it.create) newPersonWithSelected(it.create);
+    else moveSelected(it.g.id);
+  }
+  moveTo.addEventListener('focus', openMoveList);
+  moveTo.addEventListener('click', () => { if (moveList.hidden) openMoveList(); });
+  moveTo.addEventListener('input', openMoveList);
+  moveTo.addEventListener('blur', closeMoveList);
+  moveTo.addEventListener('keydown', (e) => {
+    if (imeBusy(e)) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (moveList.hidden) openMoveList();
+      const n = moveItems.length;
+      if (!n) return;
+      moveActive = e.key === 'ArrowDown' ? (moveActive + 1) % n : (moveActive <= 0 ? n - 1 : moveActive - 1);
+      syncMoveActive(true);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const it = moveItems[moveActive] || (moveItems.length === 1 ? moveItems[0] : null);
+      if (it && !moveList.hidden) chooseMove(it);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (!moveList.hidden) closeMoveList(); else moveTo.blur();
+    }
+  });
+  $('moveToggle').addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    if (moveList.hidden) { moveTo.focus(); openMoveList(); } else closeMoveList();
   });
   $('btnSelUn').addEventListener('click', () => { const sp = special(); if (sp) moveSelected(sp.id); });
   $('btnSelClear').addEventListener('click', () => { selected.clear(); syncSel(); });
